@@ -15,6 +15,7 @@ DOSSIER_PROJET = Path(__file__).resolve().parent
 DOSSIER_EXPORTS = DOSSIER_PROJET / "exports"
 CHEMIN_MODELE = DOSSIER_EXPORTS / "model.pt"
 CHEMIN_HISTORIQUE = DOSSIER_EXPORTS / "historique_entrainement.json"
+CHEMIN_ETAT_RECOMPENSES = DOSSIER_EXPORTS / "reward_state.json"
 DOSSIER_CHECKPOINTS = DOSSIER_PROJET / "checkpoints"
 DOSSIER_LOGS = DOSSIER_PROJET / "runs"
 
@@ -36,7 +37,7 @@ RESNET_BLOCS = 2                      # 2 blocs Pre-Norm (6 couches linéaires p
 # --- Hyperparamètres PPO calibrés pour TICK_SKIP=6 (20 Hz) & haut SPS ---
 GAE_GAMMA = 0.9965                    # Horizon ~14 s à 20 Hz (équivalent à 0.995 à 15 Hz)
 GAE_LAMBDA = 0.95
-REWARD_CLIP = 15.0                    # Laisse passer marquer (+10) + vitesse (+6) + air (+4.5)
+REWARD_CLIP = 50.0                    # Laisse passer marquer (+30) + vitesse (+6) + air (+4.5) sans écrêtage !
 LR_DEBUT = 3e-4
 LR_FIN = 8e-5
 ENTROPY_DEBUT = 0.012
@@ -48,14 +49,14 @@ EPOCHS_PPO = 1                        # 1 epoch sur 100k batch (standard haut SP
 TAILLE_BUFFER = 200_000
 USE_BF16_AMP = False                  # TF32 natif plus rapide que autocast BF16 sur petits batches d'inférence 336D
 
-# --- Récompenses YBot (NON PROGRESSIVES : 100 % actives dès le step 0) ---
+# --- Récompenses YBot (complètes dès le step 0 ; `toucher_balle` coupé définitivement dès 30 % de buts) ---
+SEUIL_DESACTIVATION_TOUCHE_BUT_PCT = 30.0
 RECOMPENSES = {
-    # Ratios exacts demandés (échelle 1..10)
-    "toucher_balle": 1.0,             # Contact balle (cooldown anti double-tick 0.12 s)
+    # Ratios exacts demandés + anti-touch-farming (`marquer / encaisser = ±30`)
+    "toucher_balle": 1.0,             # Contact balle actif uniquement tant que taux de buts < 30 %
     "toucher_vers_cage": 2.0,         # Jusqu'à +2.0 en plus quand la touche envoie la balle vers la cage adverse
-    "renvoi_propre_camp": -3.0,       # Pénalité (jusqu'à -3.0, sans prime de touche) si on renvoie une balle qui allait chez l'adversaire vers son propre camp
-    "marquer": 10.0,                  # But marqué
-    "encaisser": -10.0,               # But encaissé (symétrie défensive indispensable)
+    "marquer": 30.0,                  # But marqué (domine largement toute tentative de touch-farming)
+    "encaisser": -30.0,               # But encaissé (symétrie défensive stricte)
     "arret_tir": 3.0,                 # Save : dégage une balle dangereuse qui fonçait vers sa propre cage
     "vitesse_but_max": 6.0,           # Jusqu'à +6.0 selon la vitesse d'entrée dans les cages (normalisé sur 126 km/h)
     "temps_air_max": 4.5,             # Jusqu'à +4.5 payé sur touche aérienne / but (cumul en vol proche balle)
@@ -72,8 +73,6 @@ RECOMPENSES = {
 
 # --- Paramètres physiques de détection mécanique ---
 COOLDOWN_TOUCHE_SEC = 0.12
-COOLDOWN_RENVOI_CAMP_SEC = 0.50
-FENETRE_BALLE_VERS_ADVERSAIRE_SEC = 0.50
 COOLDOWN_SAVE_SEC = 1.0
 COOLDOWN_RESET_PLAFOND_SEC = 2.5
 COOLDOWN_RESET_BALLE_SEC = 0.60

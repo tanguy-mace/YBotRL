@@ -70,10 +70,27 @@ def _anneal_cosinus(debut: float, fin: float, prog: float) -> float:
     return fin + 0.5 * (debut - fin) * (1.0 + math.cos(math.pi * p))
 
 
+def _ecrire_etat_recompenses(toucher_balle_actif: bool, taux_buts_pct: float = 0.0, timesteps: int = 0) -> None:
+    config.DOSSIER_EXPORTS.mkdir(parents=True, exist_ok=True)
+    tmp = config.CHEMIN_ETAT_RECOMPENSES.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(
+            {
+                "toucher_balle_actif": bool(toucher_balle_actif),
+                "taux_buts_declencheur_pct": round(float(taux_buts_pct), 1),
+                "timesteps": int(timesteps),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    tmp.replace(config.CHEMIN_ETAT_RECOMPENSES)
+
+
 def reinitialiser_artefacts_zero() -> None:
     """Purge tous les anciens modèles, historiques et checkpoints pour garantir un départ 100 % vierge."""
     config.DOSSIER_EXPORTS.mkdir(parents=True, exist_ok=True)
-    for motif in ("*.pt", "*.pt.tmp", "*.json"):
+    for motif in ("*.pt", "*.pt.tmp", "*.json", "*.json.tmp"):
         for f in config.DOSSIER_EXPORTS.glob(motif):
             try:
                 f.unlink()
@@ -89,6 +106,7 @@ def reinitialiser_artefacts_zero() -> None:
             except OSError:
                 pass
     config.CHEMIN_HISTORIQUE.write_text("[]", encoding="utf-8")
+    _ecrire_etat_recompenses(toucher_balle_actif=True, taux_buts_pct=0.0, timesteps=0)
 
 
 @torch.no_grad()
@@ -169,6 +187,7 @@ class SuiviYBot(PPOMetricsLogger):
         self.t_debut = time.monotonic()
         self.t_dernier_export = self.t_debut
         self._premier_export_fait = False
+        self.toucher_balle_actif = True
         self.derniers_steps = 0
         self.coordinator: LearningCoordinator | None = None
         self.controller_ref: PPOAgentController | None = None
@@ -197,10 +216,31 @@ class SuiviYBot(PPOMetricsLogger):
             infos={"etiquette": etiquette, "timesteps": self.derniers_steps, "minutes_ecoulees": round(ecoule_min, 2)},
         )
         stats = evaluer_self_play(str(config.CHEMIN_MODELE), nb_episodes=nb_eval)
+
+        # Coupe définitivement `toucher_balle` dès que le taux de buts atteint 30 % (avec de vraies touches >= 50 %)
+        if (
+            self.toucher_balle_actif
+            and stats["taux_buts_pct"] >= config.SEUIL_DESACTIVATION_TOUCHE_BUT_PCT
+            and stats["taux_touches_pct"] >= 50.0
+        ):
+            self.toucher_balle_actif = False
+            _ecrire_etat_recompenses(
+                toucher_balle_actif=False,
+                taux_buts_pct=stats["taux_buts_pct"],
+                timesteps=self.derniers_steps,
+            )
+            print(
+                f"\n=== SEUIL {config.SEUIL_DESACTIVATION_TOUCHE_BUT_PCT:.0f} % BUTS ATTEINT "
+                f"({stats['taux_buts_pct']:.1f} % à {self.derniers_steps:,} steps) -> "
+                f"DÉSACTIVATION DÉFINITIVE DE toucher_balle (+1.0) ===",
+                flush=True,
+            )
+
         infos = {
             "etiquette": etiquette,
             "timesteps": self.derniers_steps,
             "minutes_ecoulees": round(ecoule_min, 2),
+            "toucher_balle_actif": self.toucher_balle_actif,
             **stats,
         }
         sauvegarder_modele(self.actor_ref, chemin=config.CHEMIN_MODELE, infos=infos)
@@ -214,14 +254,16 @@ class SuiviYBot(PPOMetricsLogger):
         self._writer.add_scalar("Eval/WaveDash", stats["wavedashes"], self.derniers_steps)
         self._writer.add_scalar("Eval/CeilReset", stats["ceil_resets"], self.derniers_steps)
         self._writer.add_scalar("Eval/BallReset", stats["ball_resets"], self.derniers_steps)
+        self._writer.add_scalar("Eval/ToucherBalleActif", 1.0 if self.toucher_balle_actif else 0.0, self.derniers_steps)
         self._writer.flush()
 
+        touche_tag = "Touche=ON" if self.toucher_balle_actif else "Touche=OFF"
         print(
             f"\n>>> [{etiquette} | {ecoule_min:.1f} min | {self.derniers_steps:,} steps] "
             f"Buts: {stats['taux_buts_pct']:.1f}% | Touches: {stats['taux_touches_pct']:.1f}% | "
             f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Air: {stats['air_time_pct']:.1f}% | "
             f"WaveDash: {int(stats['wavedashes'])} | CeilR: {int(stats['ceil_resets'])} | "
-            f"BallR: {int(stats['ball_resets'])} | Save: {int(stats['saves'])}",
+            f"BallR: {int(stats['ball_resets'])} | Save: {int(stats['saves'])} | {touche_tag}",
             flush=True,
         )
 
@@ -262,7 +304,7 @@ class SuiviYBot(PPOMetricsLogger):
         if time.monotonic() - self.t_dernier_export >= delai_export_sec:
             self.t_dernier_export = time.monotonic()
             self._premier_export_fait = True
-            self.exporter("Checkpoint", nb_eval=12)
+            self.exporter("Checkpoint", nb_eval=20)
 
         if ecoule >= self.duree_sec and self.coordinator is not None:
             print(f"\nDurée cible ({self.duree_sec / 60.0:.1f} min) atteinte — arrêt propre...", flush=True)
@@ -364,7 +406,7 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str) -> None:
         f"  Arènes     : {nb_arenes} matchs 1v1 ({nb_arenes * 2} voitures) | Device : {device_str} (BF16={config.USE_BF16_AMP})\n"
         f"  Réseau     : ResNet-MLP {TAILLE_OBSERVATION}D -> {config.RESNET_BLOCS}×Bloc({config.RESNET_DIM}) (~1.02 M params total) -> {NB_ACTIONS} actions\n"
         f"  PPO / GAE  : gamma={config.GAE_GAMMA}, batch={config.BATCH_SIZE:,}, epochs={config.EPOCHS_PPO}, minibatches={config.NB_MINIBATCHES}\n"
-        f"  Récompenses: NON PROGRESSIVES (Touche=1, VersCage=2, Save=3, WaveDash=3, CeilR=2, BallR=5, UseReset=4, Air<=4.5, But=±10, VitBut<=6)\n"
+        f"  Récompenses: But=±30, VitBut<=6, Touche=1 (coupée >=30% buts), VersCage=2, Save=3, WaveDash=3, CeilR=2, BallR=5, UseReset=4, Air<=4.5\n"
         f"  Export 3D  : {config.CHEMIN_MODELE} (départ garanti de zéro)\n",
         flush=True,
     )

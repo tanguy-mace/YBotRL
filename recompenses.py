@@ -15,7 +15,9 @@ Ratios cibles avec garde-fous anti-reward-hacking :
 
 from __future__ import annotations
 
+import json
 import math
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
@@ -52,14 +54,12 @@ class EtatJoueurYBot:
 
     # Timers & cooldowns anti-farm
     cd_touche: float = 0.0
-    cd_renvoi_camp: float = 0.0
     cd_save: float = 0.0
     cd_reset_plafond: float = 0.0
     cd_reset_balle: float = 0.0
     cd_wavedash: float = 0.0
 
     # Suivi mécanique en cours
-    balle_vers_adversaire_sec: float = 0.0
     temps_depuis_touche: float = 999.0
     temps_depuis_flip: float = 999.0
     temps_air_balle: float = 0.0
@@ -74,6 +74,24 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
     def __init__(self, dt_step: float = config.TICK_SKIP / float(common_values.TICKS_PER_SECOND)) -> None:
         self.dt = float(dt_step)
         self._etats: Dict[AgentID, EtatJoueurYBot] = {}
+        self._toucher_balle_actif: bool = True
+        self._dernier_check_etat: float = 0.0
+
+    def _verifier_desactivation_touche(self) -> None:
+        """Lit l'état partagé au plus une fois toutes les 3 s (uniquement dans `reset()`, 0 impact SPS)."""
+        if not self._toucher_balle_actif:
+            return
+        now = time.monotonic()
+        if now - self._dernier_check_etat < 3.0:
+            return
+        self._dernier_check_etat = now
+        if config.CHEMIN_ETAT_RECOMPENSES.exists():
+            try:
+                data = json.loads(config.CHEMIN_ETAT_RECOMPENSES.read_text(encoding="utf-8"))
+                if data.get("toucher_balle_actif") is False:
+                    self._toucher_balle_actif = False
+            except Exception:
+                pass
 
     def reset(
         self,
@@ -81,6 +99,7 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
         initial_state: GameState,
         shared_info: Dict[str, Any],
     ) -> None:
+        self._verifier_desactivation_touche()
         self._etats = {}
         for ag in agents:
             car = initial_state.cars[ag]
@@ -99,7 +118,6 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
                 prev_ball_vy=float(ball.linear_velocity[1]),
                 prev_ball_x=float(ball.position[0]),
                 prev_ball_y=float(ball.position[1]),
-                balle_vers_adversaire_sec=config.FENETRE_BALLE_VERS_ADVERSAIRE_SEC if float(ball.linear_velocity[1]) > 100.0 else 0.0,
             )
 
     def get_rewards(
@@ -163,8 +181,6 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
             # Avance timers & cooldowns
             if st.cd_touche > 0.0:
                 st.cd_touche = max(0.0, st.cd_touche - dt)
-            if st.cd_renvoi_camp > 0.0:
-                st.cd_renvoi_camp = max(0.0, st.cd_renvoi_camp - dt)
             if st.cd_save > 0.0:
                 st.cd_save = max(0.0, st.cd_save - dt)
             if st.cd_reset_plafond > 0.0:
@@ -173,10 +189,6 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
                 st.cd_reset_balle = max(0.0, st.cd_reset_balle - dt)
             if st.cd_wavedash > 0.0:
                 st.cd_wavedash = max(0.0, st.cd_wavedash - dt)
-            if st.balle_vers_adversaire_sec > 0.0:
-                st.balle_vers_adversaire_sec = max(0.0, st.balle_vers_adversaire_sec - dt)
-            if st.prev_ball_vy > 100.0:
-                st.balle_vers_adversaire_sec = config.FENETRE_BALLE_VERS_ADVERSAIRE_SEC
             st.temps_depuis_touche += dt
             st.temps_depuis_flip += dt
             if st.reset_en_attente_sec > 0.0:
@@ -216,24 +228,15 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
                 r += W["boost_ramasse"] * (gain_boost * 0.01)
 
             # -----------------------------------------------------------------
-            # 1. TOUCHER LA BALLE (+1.0), TOUCHER VERS LA CAGE ADVERSE (+2.0),
-            #    PÉNALITÉ RENVOI VERS SON PROPRE CAMP (-3.0) & SAVE (+3.0)
+            # 1. TOUCHER LA BALLE (+1.0 jusqu'à 30 % buts), TOUCHER VERS CAGE (+2.0)
+            #    & ARRÊT D'UN TIR / SAVE (+3.0)
             # -----------------------------------------------------------------
             if a_touche:
                 st.temps_depuis_touche = 0.0
-                renvoi_vers_soi = (st.balle_vers_adversaire_sec > 0.0) and (bvy < -100.0)
-
-                if renvoi_vers_soi:
-                    # La balle allait vers le camp adverse et le joueur la renvoie vers son propre camp :
-                    # aucune prime de touche + pénalité proportionnelle à la force du renvoi vers son camp !
-                    st.balle_vers_adversaire_sec = 0.0
-                    if st.cd_renvoi_camp <= 0.0:
-                        st.cd_renvoi_camp = config.COOLDOWN_RENVOI_CAMP_SEC
-                        intensite = 0.50 + 0.50 * min(1.0, abs(bvy) / 2000.0)
-                        r += W["renvoi_propre_camp"] * intensite
-                elif st.cd_touche <= 0.0:
+                if st.cd_touche <= 0.0:
                     st.cd_touche = config.COOLDOWN_TOUCHE_SEC
-                    r += W["toucher_balle"]
+                    if self._toucher_balle_actif:
+                        r += W["toucher_balle"]
 
                     # Direction vers la cage adverse (canonique : Y = +BACK_WALL_Y)
                     gx = -bx

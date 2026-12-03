@@ -123,59 +123,68 @@ def test_touches_vers_cage_save_et_vitesse_but():
         r_save = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
         assert r_save >= 4.0  # +1 touche +3 save (+ direction cage)
 
-        # 3. But rapide (3500 uu/s = 126 km/h) -> +10 marquer + +6 vitesse = +16 ; Orange = -10
+        # 3. But rapide (3500 uu/s = 126 km/h) -> +30 marquer + +6 vitesse = +36 ; Orange = -30
         cb.ball_touches = 0
         st.ball.position = np.array([0.0, 5350.0, 300.0], dtype=np.float32)
         st.ball.linear_velocity = np.array([0.0, 3500.0, 0.0], dtype=np.float32)
         st.goal_scored = True
         _invalider_caches(st)
         rew = rf.get_rewards(agents, st, {a: True for a in agents}, {a: False for a in agents}, {})
-        assert 15.8 <= rew[blue_id] <= 16.2
-        assert -10.2 <= rew[orange_id] <= -9.8
+        assert 35.8 <= rew[blue_id] <= 36.2
+        assert -30.2 <= rew[orange_id] <= -29.8
     finally:
         env.close()
 
 
-def test_penalite_renvoi_vers_son_propre_camp():
+def test_desactivation_toucher_balle_apres_30_pct_buts(tmp_path, monkeypatch):
+    etat_tmp = tmp_path / "reward_state.json"
+    monkeypatch.setattr(config, "CHEMIN_ETAT_RECOMPENSES", etat_tmp)
     env = creer_environnement(render=False)
     try:
         st, agents, blue_id, _ = _reset_base(env)
         rf = MaRecompense(dt_step=0.05)
         st.goal_scored = False
 
-        # Balle qui se dirigeait vers le camp adverse (+Y, vy = +900)
-        st.ball.position = np.array([0.0, 1200.0, 120.0], dtype=np.float32)
-        st.ball.linear_velocity = np.array([0.0, 900.0, 0.0], dtype=np.float32)
+        # Position neutre : touche purement latérale (+X) -> uniquement `toucher_balle` (+1.0)
+        st.ball.position = np.array([0.0, 0.0, 120.0], dtype=np.float32)
+        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
         cb = st.cars[blue_id]
-        cb.physics.position = np.array([0.0, 1400.0, 17.0], dtype=np.float32)
+        cb.physics.position = np.array([-200.0, 0.0, 17.0], dtype=np.float32)
         cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
         cb.ball_touches = 0
         _invalider_caches(st)
         rf.reset(agents, st, {})
 
-        # 1. Rebond / dégagement adverse SANS touche de Bleu -> aucune pénalité pour Bleu
-        st.ball.linear_velocity = np.array([0.0, -1200.0, 0.0], dtype=np.float32)
-        cb.ball_touches = 0
-        _invalider_caches(st)
-        r_no_touch = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert abs(r_no_touch) < 0.05
-
-        # 2. Même situation, mais Bleu touche la balle et la renvoie fort vers son camp (-Y, vy = -2000) -> pénalité -3.0 (sans +1.0 de touche !)
-        st.ball.linear_velocity = np.array([0.0, 900.0, 0.0], dtype=np.float32)
-        cb.ball_touches = 0
-        _invalider_caches(st)
-        rf.reset(agents, st, {})
-
-        # Step intermédiaire (inversion en 2 steps : +900 -> +10 -> -2000)
-        st.ball.linear_velocity = np.array([0.0, 10.0, 0.0], dtype=np.float32)
-        _invalider_caches(st)
-        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
-
-        st.ball.linear_velocity = np.array([0.0, -2000.0, 0.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([600.0, 0.0, 0.0], dtype=np.float32)
         cb.ball_touches = 1
         _invalider_caches(st)
-        r_backpass = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert -3.05 <= r_backpass <= -2.95
+        r_avant = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        assert 0.95 <= r_avant <= 1.05
+
+        # Simule l'atteinte des 30 % de buts -> fichier d'état passe `toucher_balle_actif` à False
+        etat_tmp.write_text('{"toucher_balle_actif": false}', encoding="utf-8")
+        rf._dernier_check_etat = 0.0  # force la lecture immédiate dans reset()
+        cb.ball_touches = 0
+        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
+        _invalider_caches(st)
+        rf.reset(agents, st, {})
+        assert rf._toucher_balle_actif is False
+
+        # Touche neutre latérale désormais à 0.0 (plus de touch-farming !)
+        st.ball.linear_velocity = np.array([600.0, 0.0, 0.0], dtype=np.float32)
+        cb.ball_touches = 1
+        _invalider_caches(st)
+        r_apres_neutre = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        assert abs(r_apres_neutre) < 0.05
+
+        # Mais une touche vers la cage adverse continue bien à rapporter ~+2.0 !
+        rf.reset(agents, st, {})
+        st.ball.position = np.array([0.0, 1000.0, 120.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([0.0, 2600.0, 120.0], dtype=np.float32)
+        cb.ball_touches = 1
+        _invalider_caches(st)
+        r_apres_tir = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        assert 1.85 <= r_apres_tir <= 2.05
     finally:
         env.close()
 
