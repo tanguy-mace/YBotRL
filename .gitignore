@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+checkpoints/
+runs/
+wandb/
+*.log
+*.pid
+exports/*.pt
+exports/*.pt.tmp
+exports/*.onnx
+exports/*.json
+shmem_flinks/
+!exports/.gitkeep
