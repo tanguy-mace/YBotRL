@@ -53,6 +53,7 @@ RECOMPENSES = {
     # Ratios exacts demandés (échelle 1..10)
     "toucher_balle": 1.0,             # Contact balle (cooldown anti double-tick 0.12 s)
     "toucher_vers_cage": 2.0,         # Jusqu'à +2.0 en plus quand la touche envoie la balle vers la cage adverse
+    "renvoi_propre_camp": -3.0,       # Pénalité (jusqu'à -3.0, sans prime de touche) si on renvoie une balle qui allait chez l'adversaire vers son propre camp
     "marquer": 10.0,                  # But marqué
     "encaisser": -10.0,               # But encaissé (symétrie défensive indispensable)
     "arret_tir": 3.0,                 # Save : dégage une balle dangereuse qui fonçait vers sa propre cage
@@ -71,6 +72,8 @@ RECOMPENSES = {
 
 # --- Paramètres physiques de détection mécanique ---
 COOLDOWN_TOUCHE_SEC = 0.12
+COOLDOWN_RENVOI_CAMP_SEC = 0.50
+FENETRE_BALLE_VERS_ADVERSAIRE_SEC = 0.50
 COOLDOWN_SAVE_SEC = 1.0
 COOLDOWN_RESET_PLAFOND_SEC = 2.5
 COOLDOWN_RESET_BALLE_SEC = 0.60

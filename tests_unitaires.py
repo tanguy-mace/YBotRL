@@ -136,6 +136,50 @@ def test_touches_vers_cage_save_et_vitesse_but():
         env.close()
 
 
+def test_penalite_renvoi_vers_son_propre_camp():
+    env = creer_environnement(render=False)
+    try:
+        st, agents, blue_id, _ = _reset_base(env)
+        rf = MaRecompense(dt_step=0.05)
+        st.goal_scored = False
+
+        # Balle qui se dirigeait vers le camp adverse (+Y, vy = +900)
+        st.ball.position = np.array([0.0, 1200.0, 120.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([0.0, 900.0, 0.0], dtype=np.float32)
+        cb = st.cars[blue_id]
+        cb.physics.position = np.array([0.0, 1400.0, 17.0], dtype=np.float32)
+        cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
+        cb.ball_touches = 0
+        _invalider_caches(st)
+        rf.reset(agents, st, {})
+
+        # 1. Rebond / dégagement adverse SANS touche de Bleu -> aucune pénalité pour Bleu
+        st.ball.linear_velocity = np.array([0.0, -1200.0, 0.0], dtype=np.float32)
+        cb.ball_touches = 0
+        _invalider_caches(st)
+        r_no_touch = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        assert abs(r_no_touch) < 0.05
+
+        # 2. Même situation, mais Bleu touche la balle et la renvoie fort vers son camp (-Y, vy = -2000) -> pénalité -3.0 (sans +1.0 de touche !)
+        st.ball.linear_velocity = np.array([0.0, 900.0, 0.0], dtype=np.float32)
+        cb.ball_touches = 0
+        _invalider_caches(st)
+        rf.reset(agents, st, {})
+
+        # Step intermédiaire (inversion en 2 steps : +900 -> +10 -> -2000)
+        st.ball.linear_velocity = np.array([0.0, 10.0, 0.0], dtype=np.float32)
+        _invalider_caches(st)
+        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
+
+        st.ball.linear_velocity = np.array([0.0, -2000.0, 0.0], dtype=np.float32)
+        cb.ball_touches = 1
+        _invalider_caches(st)
+        r_backpass = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        assert -3.05 <= r_backpass <= -2.95
+    finally:
+        env.close()
+
+
 def test_air_time_ceiling_reset_ball_reset_use_flip_et_wavedash():
     env = creer_environnement(render=False)
     try:
