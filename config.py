@@ -49,14 +49,31 @@ EPOCHS_PPO = 1                        # 1 epoch sur 100k batch (standard haut SP
 TAILLE_BUFFER = 200_000
 USE_BF16_AMP = False                  # TF32 natif plus rapide que autocast BF16 sur petits batches d'inférence 336D
 
-# --- Récompenses YBot (complètes dès le step 0 ; `toucher_balle` coupé définitivement dès 30 % de buts) ---
-SEUIL_DESACTIVATION_TOUCHE_BUT_PCT = 30.0
+# --- Auto-suppression anti-reward-hacking (système évolutif YBotRL) ---
+# Chaque composante ci-dessous démarre active et est supprimée définitivement dès que son cumul
+# sur un épisode dépasse la récompense d'un but (`RECOMPENSES["marquer"]`) dans >= 30 % des cas.
+# Seuls `marquer`, `encaisser` et `vitesse_but_max` persistent quoi qu'il arrive.
+SEUIL_PRUNING_CAS_PCT = 30.0
+EVAL_DUREE_MAX_EPISODE_SEC = 45.0     # Durée max d'un épisode d'évaluation pour mesurer le vrai cumul/épisode
+COMPOSANTES_AUTO_PRUNING = (
+    "toucher_balle",
+    "toucher_vers_cage",
+    "arret_tir",
+    "temps_air",
+    "reset_plafond",
+    "reset_balle",
+    "utiliser_flip_reset",
+    "wave_dash",
+    "approcher_balle",
+    "boost_ramasse",
+)
+
 RECOMPENSES = {
-    # Ratios exacts demandés + anti-touch-farming (`marquer / encaisser = ±30`)
-    "toucher_balle": 1.0,             # Contact balle actif uniquement tant que taux de buts < 30 %
-    "toucher_vers_cage": 2.0,         # Jusqu'à +2.0 en plus quand la touche envoie la balle vers la cage adverse
-    "marquer": 30.0,                  # But marqué (domine largement toute tentative de touch-farming)
-    "encaisser": -30.0,               # But encaissé (symétrie défensive stricte)
+    # Ratios demandés : chaque récompense hors but s'auto-supprime si elle devient un reward-hacker
+    "toucher_balle": 1.0,             # Contact balle (auto-supprimé si > but dans >= 30 % des cas)
+    "toucher_vers_cage": 2.0,         # Jusqu'à +2.0 vers la cage adverse (auto-supprimé si > but dans >= 30 % des cas)
+    "marquer": 30.0,                  # But marqué (persiste TOUJOURS — sert de référence anti-reward-hacking)
+    "encaisser": -30.0,               # But encaissé (persiste TOUJOURS — symétrie défensive)
     "arret_tir": 3.0,                 # Save : dégage une balle dangereuse qui fonçait vers sa propre cage
     "vitesse_but_max": 6.0,           # Jusqu'à +6.0 selon la vitesse d'entrée dans les cages (normalisé sur 126 km/h)
     "temps_air_max": 4.5,             # Jusqu'à +4.5 payé sur touche aérienne / but (cumul en vol proche balle)

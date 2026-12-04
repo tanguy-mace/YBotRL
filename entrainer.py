@@ -70,14 +70,21 @@ def _anneal_cosinus(debut: float, fin: float, prog: float) -> float:
     return fin + 0.5 * (debut - fin) * (1.0 + math.cos(math.pi * p))
 
 
-def _ecrire_etat_recompenses(toucher_balle_actif: bool, taux_buts_pct: float = 0.0, timesteps: int = 0) -> None:
+def _ecrire_etat_recompenses(
+    actives: Dict[str, bool],
+    supprimees: Dict[str, Dict[str, Any]],
+    timesteps: int = 0,
+) -> None:
+    """Écrit atomiquement la table des récompenses actives/supprimées dans `exports/reward_state.json`."""
     config.DOSSIER_EXPORTS.mkdir(parents=True, exist_ok=True)
     tmp = config.CHEMIN_ETAT_RECOMPENSES.with_suffix(".json.tmp")
     tmp.write_text(
         json.dumps(
             {
-                "toucher_balle_actif": bool(toucher_balle_actif),
-                "taux_buts_declencheur_pct": round(float(taux_buts_pct), 1),
+                "seuil_but": abs(float(config.RECOMPENSES["marquer"])),
+                "seuil_cas_pct": float(config.SEUIL_PRUNING_CAS_PCT),
+                "actives": {k: bool(actives.get(k, True)) for k in config.COMPOSANTES_AUTO_PRUNING},
+                "supprimees": supprimees,
                 "timesteps": int(timesteps),
             },
             indent=2,
@@ -85,6 +92,28 @@ def _ecrire_etat_recompenses(toucher_balle_actif: bool, taux_buts_pct: float = 0
         encoding="utf-8",
     )
     tmp.replace(config.CHEMIN_ETAT_RECOMPENSES)
+
+
+def verifier_et_elaguer_recompenses(
+    actives: Dict[str, bool],
+    depassement_but_pct: Dict[str, float],
+    cumul_moyen: Dict[str, float],
+    seuil_cas_pct: float = config.SEUIL_PRUNING_CAS_PCT,
+) -> List[Tuple[str, float, float]]:
+    """Supprime définitivement toute composante qui dépasse le but dans >= `seuil_cas_pct` % des cas.
+
+    Modifie `actives` en place et retourne la liste des nouvelles composantes supprimées :
+    `[(nom_composante, taux_depassement_pct, cumul_moyen), ...]`.
+    """
+    nouvelles: List[Tuple[str, float, float]] = []
+    for comp in config.COMPOSANTES_AUTO_PRUNING:
+        if not actives.get(comp, True):
+            continue
+        pct = float(depassement_but_pct.get(comp, 0.0))
+        if pct >= seuil_cas_pct:
+            actives[comp] = False
+            nouvelles.append((comp, pct, float(cumul_moyen.get(comp, 0.0))))
+    return nouvelles
 
 
 def reinitialiser_artefacts_zero() -> None:
@@ -106,15 +135,24 @@ def reinitialiser_artefacts_zero() -> None:
             except OSError:
                 pass
     config.CHEMIN_HISTORIQUE.write_text("[]", encoding="utf-8")
-    _ecrire_etat_recompenses(toucher_balle_actif=True, taux_buts_pct=0.0, timesteps=0)
+    actives_init = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
+    _ecrire_etat_recompenses(actives=actives_init, supprimees={}, timesteps=0)
 
 
 @torch.no_grad()
-def evaluer_self_play(chemin_modele: str, nb_episodes: int = 12) -> Dict[str, float]:
-    """Évalue rapidement le modèle en 1v1 sur CPU (0 Mo VRAM) et suit buts, air-time et mécaniques."""
+def evaluer_self_play(
+    chemin_modele: str,
+    nb_episodes: int = 20,
+    actives: Dict[str, bool] | None = None,
+) -> Dict[str, Any]:
+    """Évalue le modèle en 1v1 sur CPU (0 Mo VRAM) et détecte chaque récompense qui dépasse un but."""
     modele, _ = charger_modele(chemin_modele, device="cpu")
     env = creer_environnement(render=False)
+    env.reward_fn._enregistrer_details = True
+    if actives is not None:
+        env.reward_fn.appliquer_actives(actives)
 
+    seuil_but = abs(float(config.RECOMPENSES["marquer"]))
     buts = 0
     ep_avec_touche = 0
     vitesses_buts: List[float] = []
@@ -125,15 +163,20 @@ def evaluer_self_play(chemin_modele: str, nb_episodes: int = 12) -> Dict[str, fl
     ball_resets = 0
     saves = 0
 
+    nb_agent_eps = 0
+    depassements: Dict[str, int] = {k: 0 for k in config.COMPOSANTES_AUTO_PRUNING}
+    sommes_comp: Dict[str, float] = {k: 0.0 for k in config.COMPOSANTES_AUTO_PRUNING}
+
     try:
+        max_steps = int(config.EVAL_DUREE_MAX_EPISODE_SEC * (120.0 / config.TICK_SKIP))
         for _ in range(nb_episodes):
             obs = env.reset()
             agents = sorted(obs.keys())
             a_touche_ep = False
-            max_steps = int(12.0 * (120.0 / config.TICK_SKIP))
             for _ in range(max_steps):
-                actions = {ag: choisir_action(modele, obs[ag], deterministe=True) for ag in agents}
-                obs, rews, term, trunc = env.step(actions)
+                # Politique stochastique = comportement réel collecté par PPO (détecte fidèlement le farming)
+                actions = {ag: choisir_action(modele, obs[ag], deterministe=False) for ag in agents}
+                obs, _, term, trunc = env.step(actions)
                 st = env.state
                 for ag in agents:
                     car = st.cars[ag]
@@ -142,8 +185,6 @@ def evaluer_self_play(chemin_modele: str, nb_episodes: int = 12) -> Dict[str, fl
                         a_touche_ep = True
                     if not car.on_ground and float(car.physics.position[2]) >= config.HAUTEUR_AIR_VOITURE_UU:
                         steps_air += 1
-                    # Compte les événements majeurs via l'état interne de MaRecompense
-                    r_val = float(rews.get(ag, 0.0))
                     if not st.goal_scored:
                         e = env.reward_fn._etats.get(ag)
                         if e is not None:
@@ -155,17 +196,28 @@ def evaluer_self_play(chemin_modele: str, nb_episodes: int = 12) -> Dict[str, fl
                                 ball_resets += 1
                             if e.cd_save >= config.COOLDOWN_SAVE_SEC - 1e-3:
                                 saves += 1
-                        _ = r_val
                 if any(term.values()) or any(trunc.values()):
                     if st.goal_scored:
                         buts += 1
                         vitesses_buts.append(float(np.linalg.norm(st.ball.linear_velocity)) * 0.036)
                     break
+
+            # Bilan par agent-épisode pour chaque composante active : dépasse-t-elle la valeur d'un but ?
+            for ag in agents:
+                nb_agent_eps += 1
+                cumuls = env.reward_fn.cumuls_episode.get(ag, {})
+                for comp in config.COMPOSANTES_AUTO_PRUNING:
+                    val = float(cumuls.get(comp, 0.0))
+                    sommes_comp[comp] += val
+                    if val > seuil_but:
+                        depassements[comp] += 1
+
             if a_touche_ep:
                 ep_avec_touche += 1
     finally:
         env.close()
 
+    denom = max(1, nb_agent_eps)
     return {
         "taux_buts_pct": round(100.0 * buts / max(1, nb_episodes), 1),
         "taux_touches_pct": round(100.0 * ep_avec_touche / max(1, nb_episodes), 1),
@@ -175,11 +227,17 @@ def evaluer_self_play(chemin_modele: str, nb_episodes: int = 12) -> Dict[str, fl
         "ceil_resets": float(ceil_resets),
         "ball_resets": float(ball_resets),
         "saves": float(saves),
+        "depassement_but_pct": {
+            k: round(100.0 * depassements[k] / denom, 1) for k in config.COMPOSANTES_AUTO_PRUNING
+        },
+        "cumul_moyen_composantes": {
+            k: round(sommes_comp[k] / denom, 2) for k in config.COMPOSANTES_AUTO_PRUNING
+        },
     }
 
 
 class SuiviYBot(PPOMetricsLogger):
-    """Logger PPO haute performance : schedule cosinus LR/Entropie, exports live et arrêt propre."""
+    """Logger PPO haute performance : schedule cosinus, auto-pruning anti-reward-hacking & exports live."""
 
     def __init__(self, duree_minutes: float, run_name: str) -> None:
         super().__init__()
@@ -187,7 +245,8 @@ class SuiviYBot(PPOMetricsLogger):
         self.t_debut = time.monotonic()
         self.t_dernier_export = self.t_debut
         self._premier_export_fait = False
-        self.toucher_balle_actif = True
+        self.recompenses_actives: Dict[str, bool] = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
+        self.recompenses_supprimees: Dict[str, Dict[str, Any]] = {}
         self.derniers_steps = 0
         self.coordinator: LearningCoordinator | None = None
         self.controller_ref: PPOAgentController | None = None
@@ -206,7 +265,7 @@ class SuiviYBot(PPOMetricsLogger):
                     pg["lr"] = lr
         return lr, ent
 
-    def exporter(self, etiquette: str, nb_eval: int = 12) -> None:
+    def exporter(self, etiquette: str, nb_eval: int = 20) -> None:
         if self.actor_ref is None:
             return
         ecoule_min = (time.monotonic() - self.t_debut) / 60.0
@@ -215,32 +274,48 @@ class SuiviYBot(PPOMetricsLogger):
             chemin=config.CHEMIN_MODELE,
             infos={"etiquette": etiquette, "timesteps": self.derniers_steps, "minutes_ecoulees": round(ecoule_min, 2)},
         )
-        stats = evaluer_self_play(str(config.CHEMIN_MODELE), nb_episodes=nb_eval)
+        stats = evaluer_self_play(
+            str(config.CHEMIN_MODELE),
+            nb_episodes=nb_eval,
+            actives=self.recompenses_actives,
+        )
 
-        # Coupe définitivement `toucher_balle` dès que le taux de buts atteint 30 % (avec de vraies touches >= 50 %)
-        if (
-            self.toucher_balle_actif
-            and stats["taux_buts_pct"] >= config.SEUIL_DESACTIVATION_TOUCHE_BUT_PCT
-            and stats["taux_touches_pct"] >= 50.0
-        ):
-            self.toucher_balle_actif = False
+        # Auto-suppression de toute récompense qui dépasse le but (>= 30 % des épisodes-agents)
+        nouvelles = verifier_et_elaguer_recompenses(
+            actives=self.recompenses_actives,
+            depassement_but_pct=stats["depassement_but_pct"],
+            cumul_moyen=stats["cumul_moyen_composantes"],
+            seuil_cas_pct=config.SEUIL_PRUNING_CAS_PCT,
+        )
+        if nouvelles:
+            seuil_but = abs(float(config.RECOMPENSES["marquer"]))
+            for comp, pct, moy in nouvelles:
+                self.recompenses_supprimees[comp] = {
+                    "taux_depassement_pct": pct,
+                    "cumul_moyen": moy,
+                    "seuil_but": seuil_but,
+                    "timesteps": self.derniers_steps,
+                    "minutes_ecoulees": round(ecoule_min, 2),
+                }
+                print(
+                    f"\n=== AUTO-PRUNING ANTI-FARM : '{comp}' SUPPRIMÉE DÉFINITIVEMENT "
+                    f"(dépasse le but {seuil_but:.0f} dans {pct:.1f} % des cas >= {config.SEUIL_PRUNING_CAS_PCT:.0f} %, "
+                    f"moy={moy:.1f} à {self.derniers_steps:,} steps) ===",
+                    flush=True,
+                )
             _ecrire_etat_recompenses(
-                toucher_balle_actif=False,
-                taux_buts_pct=stats["taux_buts_pct"],
+                actives=self.recompenses_actives,
+                supprimees=self.recompenses_supprimees,
                 timesteps=self.derniers_steps,
             )
-            print(
-                f"\n=== SEUIL {config.SEUIL_DESACTIVATION_TOUCHE_BUT_PCT:.0f} % BUTS ATTEINT "
-                f"({stats['taux_buts_pct']:.1f} % à {self.derniers_steps:,} steps) -> "
-                f"DÉSACTIVATION DÉFINITIVE DE toucher_balle (+1.0) ===",
-                flush=True,
-            )
 
+        nb_actives = sum(1 for v in self.recompenses_actives.values() if v)
         infos = {
             "etiquette": etiquette,
             "timesteps": self.derniers_steps,
             "minutes_ecoulees": round(ecoule_min, 2),
-            "toucher_balle_actif": self.toucher_balle_actif,
+            "recompenses_actives": dict(self.recompenses_actives),
+            "recompenses_supprimees": list(self.recompenses_supprimees.keys()),
             **stats,
         }
         sauvegarder_modele(self.actor_ref, chemin=config.CHEMIN_MODELE, infos=infos)
@@ -254,16 +329,20 @@ class SuiviYBot(PPOMetricsLogger):
         self._writer.add_scalar("Eval/WaveDash", stats["wavedashes"], self.derniers_steps)
         self._writer.add_scalar("Eval/CeilReset", stats["ceil_resets"], self.derniers_steps)
         self._writer.add_scalar("Eval/BallReset", stats["ball_resets"], self.derniers_steps)
-        self._writer.add_scalar("Eval/ToucherBalleActif", 1.0 if self.toucher_balle_actif else 0.0, self.derniers_steps)
+        self._writer.add_scalar("Eval/NbRecompensesActives", float(nb_actives), self.derniers_steps)
+        for comp in config.COMPOSANTES_AUTO_PRUNING:
+            self._writer.add_scalar(f"RewardActive/{comp}", 1.0 if self.recompenses_actives[comp] else 0.0, self.derniers_steps)
+            self._writer.add_scalar(f"RewardOverGoalPct/{comp}", float(stats["depassement_but_pct"].get(comp, 0.0)), self.derniers_steps)
         self._writer.flush()
 
-        touche_tag = "Touche=ON" if self.toucher_balle_actif else "Touche=OFF"
+        pruned_txt = ",".join(self.recompenses_supprimees.keys()) if self.recompenses_supprimees else "aucune"
         print(
             f"\n>>> [{etiquette} | {ecoule_min:.1f} min | {self.derniers_steps:,} steps] "
             f"Buts: {stats['taux_buts_pct']:.1f}% | Touches: {stats['taux_touches_pct']:.1f}% | "
             f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Air: {stats['air_time_pct']:.1f}% | "
             f"WaveDash: {int(stats['wavedashes'])} | CeilR: {int(stats['ceil_resets'])} | "
-            f"BallR: {int(stats['ball_resets'])} | Save: {int(stats['saves'])} | {touche_tag}",
+            f"BallR: {int(stats['ball_resets'])} | Save: {int(stats['saves'])} | "
+            f"RewActives: {nb_actives}/{len(config.COMPOSANTES_AUTO_PRUNING)} (suppr: {pruned_txt})",
             flush=True,
         )
 
@@ -406,7 +485,7 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str) -> None:
         f"  Arènes     : {nb_arenes} matchs 1v1 ({nb_arenes * 2} voitures) | Device : {device_str} (BF16={config.USE_BF16_AMP})\n"
         f"  Réseau     : ResNet-MLP {TAILLE_OBSERVATION}D -> {config.RESNET_BLOCS}×Bloc({config.RESNET_DIM}) (~1.02 M params total) -> {NB_ACTIONS} actions\n"
         f"  PPO / GAE  : gamma={config.GAE_GAMMA}, batch={config.BATCH_SIZE:,}, epochs={config.EPOCHS_PPO}, minibatches={config.NB_MINIBATCHES}\n"
-        f"  Récompenses: But=±30, VitBut<=6, Touche=1 (coupée >=30% buts), VersCage=2, Save=3, WaveDash=3, CeilR=2, BallR=5, UseReset=4, Air<=4.5\n"
+        f"  Récompenses: Auto-pruning anti-farm (supprimée si > but ±30 dans >= {config.SEUIL_PRUNING_CAS_PCT:.0f}% des cas ; But=±30 & VitBut<=6 persistent)\n"
         f"  Export 3D  : {config.CHEMIN_MODELE} (départ garanti de zéro)\n",
         flush=True,
     )

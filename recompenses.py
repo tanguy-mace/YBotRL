@@ -1,16 +1,15 @@
-"""Système de récompense complet et NON PROGRESSIF pour YBot (100 % actif dès le step 0).
+"""Système de récompense évolutif par auto-suppression anti-reward-hacking (YBotRL).
 
-Ratios cibles avec garde-fous anti-reward-hacking :
-  - toucher la balle                       : +1.0 (cooldown 0.12 s anti-pinch)
-  - toucher vers les buts adverses         : jusqu'à +2.0 supplémentaires (alignement + puissance)
-  - marquer / encaisser                    : +10.0 / -10.0
-  - arrêter un tir (save)                  : +3.0 (cooldown 1.0 s)
-  - vitesse de la balle sur but            : jusqu'à +6.0 (normalisé sur 126 km/h)
-  - temps passé en l'air proche de la balle: jusqu'à +4.5 (versé sur touche aérienne / but + micro-guide 0.15/s)
-  - reset sur le plafond                   : +2.0 (3+ roues au plafond, voiture inversée, cooldown 2.5 s)
-  - reset sur la balle                     : +5.0 (4 roues sur la balle en plein air, cooldown 0.6 s)
-  - utiliser son flip après un reset       : +4.0 (flip consommé en touchant la balle après reset plafond ou balle)
-  - wave dash utile                        : +3.0 (atterrissage post-flip avec +Δv > 180 uu/s vers le jeu, cooldown 2.0 s)
+Principe :
+  - Toutes les récompenses démarrent actives dès le step 0 (touches, tirs vers la cage,
+    saves, temps en l'air, ceiling reset, ball flip reset, utilisation du flip, wavedash,
+    approche et boost).
+  - Si l'une de ces récompenses dépasse la valeur d'un but (`RECOMPENSES["marquer"] = 30.0`)
+    dans au moins 30 % des épisodes-agents évalués, `entrainer.py` la désactive définitivement
+    dans `exports/reward_state.json`.
+  - Chaque worker synchronise cet état au plus 1 fois / 3 s (via `st_mtime`, 0 impact SPS).
+  - À terme, seuls le but (`marquer` / `encaisser` + `vitesse_but_max`) et les mécaniques qui
+    ne dégénèrent jamais en reward-hacking persistent.
 """
 
 from __future__ import annotations
@@ -19,12 +18,11 @@ import json
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-import numpy as np
 from rlgym.api import AgentID, RewardFunction
 from rlgym.rocket_league import common_values
-from rlgym.rocket_league.api import Car, GameState
+from rlgym.rocket_league.api import GameState
 
 import config
 
@@ -52,7 +50,7 @@ class EtatJoueurYBot:
     prev_ball_x: float = 0.0
     prev_ball_y: float = 0.0
 
-    # Timers & cooldowns anti-farm
+    # Timers & cooldowns
     cd_touche: float = 0.0
     cd_save: float = 0.0
     cd_reset_plafond: float = 0.0
@@ -69,29 +67,54 @@ class EtatJoueurYBot:
 
 
 class MaRecompense(RewardFunction[AgentID, GameState, float]):
-    """Récompense complète non progressive YBot — optimisée en pur scalaire Python pour haut SPS."""
+    """Récompense évolutive YBotRL : auto-pruning par composante, pur scalaire Python (haut SPS)."""
 
-    def __init__(self, dt_step: float = config.TICK_SKIP / float(common_values.TICKS_PER_SECOND)) -> None:
+    def __init__(
+        self,
+        dt_step: float = config.TICK_SKIP / float(common_values.TICKS_PER_SECOND),
+        enregistrer_details: bool = False,
+    ) -> None:
         self.dt = float(dt_step)
         self._etats: Dict[AgentID, EtatJoueurYBot] = {}
-        self._toucher_balle_actif: bool = True
+        self._actives: Dict[str, bool] = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
+        self._etat_mtime: float = 0.0
         self._dernier_check_etat: float = 0.0
+        self._enregistrer_details: bool = bool(enregistrer_details)
+        self.cumuls_episode: Dict[AgentID, Dict[str, float]] = {}
 
-    def _verifier_desactivation_touche(self) -> None:
-        """Lit l'état partagé au plus une fois toutes les 3 s (uniquement dans `reset()`, 0 impact SPS)."""
-        if not self._toucher_balle_actif:
+    def appliquer_actives(self, actives: Optional[Dict[str, bool]]) -> None:
+        """Applique explicitement un dictionnaire d'activations (utile en évaluation et tests)."""
+        if not actives:
+            return
+        for k in self._actives:
+            if k in actives:
+                self._actives[k] = bool(actives[k])
+
+    def _synchroniser_actives(self, forcer: bool = False) -> None:
+        """Lit `exports/reward_state.json` dans `reset()` (max 1×/3 s + test `st_mtime`, 0 impact SPS)."""
+        if not any(self._actives.values()):
             return
         now = time.monotonic()
-        if now - self._dernier_check_etat < 3.0:
+        if not forcer and (now - self._dernier_check_etat < 3.0):
             return
         self._dernier_check_etat = now
-        if config.CHEMIN_ETAT_RECOMPENSES.exists():
-            try:
-                data = json.loads(config.CHEMIN_ETAT_RECOMPENSES.read_text(encoding="utf-8"))
-                if data.get("toucher_balle_actif") is False:
-                    self._toucher_balle_actif = False
-            except Exception:
-                pass
+        p = config.CHEMIN_ETAT_RECOMPENSES
+        try:
+            st_file = p.stat()
+        except OSError:
+            return
+        if not forcer and st_file.st_mtime <= self._etat_mtime:
+            return
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            self._etat_mtime = st_file.st_mtime
+            actives = data.get("actives")
+            if isinstance(actives, dict):
+                for k in self._actives:
+                    if actives.get(k) is False:
+                        self._actives[k] = False
+        except Exception:
+            pass
 
     def reset(
         self,
@@ -99,8 +122,15 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
         initial_state: GameState,
         shared_info: Dict[str, Any],
     ) -> None:
-        self._verifier_desactivation_touche()
+        self._synchroniser_actives()
         self._etats = {}
+        if self._enregistrer_details:
+            self.cumuls_episode = {
+                ag: {k: 0.0 for k in config.COMPOSANTES_AUTO_PRUNING} for ag in agents
+            }
+        else:
+            self.cumuls_episode = {}
+
         for ag in agents:
             car = initial_state.cars[ag]
             is_orange = car.team_num == common_values.ORANGE_TEAM
@@ -130,7 +160,21 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
     ) -> Dict[AgentID, float]:
         dt = self.dt
         W = config.RECOMPENSES
+        act = self._actives
+        track_det = self._enregistrer_details
         rewards: Dict[AgentID, float] = {}
+
+        # Accès locaux ultra-rapides aux booléens d'activation
+        act_approcher = act["approcher_balle"]
+        act_boost = act["boost_ramasse"]
+        act_touche = act["toucher_balle"]
+        act_vers_cage = act["toucher_vers_cage"]
+        act_save = act["arret_tir"]
+        act_air = act["temps_air"]
+        act_ceil = act["reset_plafond"]
+        act_ball_r = act["reset_balle"]
+        act_use_r = act["utiliser_flip_reset"]
+        act_wd = act["wave_dash"]
 
         # Si un seul joueur touche la balle, réinitialise le suivi aérien offensif de l'adversaire
         toucheur_unique = None
@@ -152,6 +196,7 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
             if st is None:
                 st = EtatJoueurYBot()
                 self._etats[ag] = st
+            det = self.cumuls_episode.setdefault(ag, {k: 0.0 for k in config.COMPOSANTES_AUTO_PRUNING}) if track_det else None
 
             is_orange = car.team_num == common_values.ORANGE_TEAM
             ball = state.inverted_ball if is_orange else state.ball
@@ -220,36 +265,48 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
             vit_vers_balle = 0.0
             if dist_balle > 1e-4:
                 vit_vers_balle = ((cvx * dx + cvy * dy + cvz * dz) / dist_balle) / CAR_MAX_SPEED
-                r += W["approcher_balle"] * vit_vers_balle
+                if act_approcher:
+                    val = W["approcher_balle"] * vit_vers_balle
+                    r += val
+                    if det is not None:
+                        det["approcher_balle"] += val
 
             cur_boost = float(car.boost_amount)
             gain_boost = cur_boost - st.prev_boost
-            if (not is_demoed) and (not st.prev_is_demoed) and gain_boost > 1e-4:
-                r += W["boost_ramasse"] * (gain_boost * 0.01)
+            if act_boost and (not is_demoed) and (not st.prev_is_demoed) and gain_boost > 1e-4:
+                val = W["boost_ramasse"] * (gain_boost * 0.01)
+                r += val
+                if det is not None:
+                    det["boost_ramasse"] += val
 
             # -----------------------------------------------------------------
-            # 1. TOUCHER LA BALLE (+1.0 jusqu'à 30 % buts), TOUCHER VERS CAGE (+2.0)
-            #    & ARRÊT D'UN TIR / SAVE (+3.0)
+            # 1. TOUCHER LA BALLE (+1.0), TOUCHER VERS CAGE (+2.0) & SAVE (+3.0)
             # -----------------------------------------------------------------
             if a_touche:
                 st.temps_depuis_touche = 0.0
                 if st.cd_touche <= 0.0:
                     st.cd_touche = config.COOLDOWN_TOUCHE_SEC
-                    if self._toucher_balle_actif:
-                        r += W["toucher_balle"]
+                    if act_touche:
+                        val = W["toucher_balle"]
+                        r += val
+                        if det is not None:
+                            det["toucher_balle"] += val
 
-                    # Direction vers la cage adverse (canonique : Y = +BACK_WALL_Y)
-                    gx = -bx
-                    gy = GOAL_TARGET_Y - by
-                    gz = GOAL_TARGET_Z - bz
-                    gnorm = math.sqrt(gx * gx + gy * gy + gz * gz)
-                    if ball_speed > 120.0 and gnorm > 1e-4:
-                        align_cage = (bvx * gx + bvy * gy + bvz * gz) / (ball_speed * gnorm)
-                        if align_cage > 0.0:
-                            puissance = min(1.0, ball_speed / 2500.0)
-                            r += W["toucher_vers_cage"] * align_cage * (0.40 + 0.60 * puissance)
+                    if act_vers_cage:
+                        gx = -bx
+                        gy = GOAL_TARGET_Y - by
+                        gz = GOAL_TARGET_Z - bz
+                        gnorm = math.sqrt(gx * gx + gy * gy + gz * gz)
+                        if ball_speed > 120.0 and gnorm > 1e-4:
+                            align_cage = (bvx * gx + bvy * gy + bvz * gz) / (ball_speed * gnorm)
+                            if align_cage > 0.0:
+                                puissance = min(1.0, ball_speed / 2500.0)
+                                val = W["toucher_vers_cage"] * align_cage * (0.40 + 0.60 * puissance)
+                                r += val
+                                if det is not None:
+                                    det["toucher_vers_cage"] += val
 
-                # Arrêt défensif (Save) : balle dangereuse devant notre cage (-Y) repoussée
+                # Arrêt défensif (Save)
                 if (
                     st.cd_save <= 0.0
                     and by < -2200.0
@@ -258,7 +315,11 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
                     and bvy > 80.0
                 ):
                     st.cd_save = config.COOLDOWN_SAVE_SEC
-                    r += W["arret_tir"]
+                    if act_save:
+                        val = W["arret_tir"]
+                        r += val
+                        if det is not None:
+                            det["arret_tir"] += val
 
             elif st.temps_depuis_touche > config.FENETRE_ACTION_OFFENSIVE_SEC:
                 st.temps_air_balle = 0.0
@@ -270,27 +331,29 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
             voiture_en_air = (not on_ground) and (cz >= config.HAUTEUR_AIR_VOITURE_UU)
             balle_en_air = bz >= config.HAUTEUR_AIR_BALLE_UU
 
-            if voiture_en_air and balle_en_air and dist_balle <= config.DIST_AIR_BALLE_UU:
+            if act_air and voiture_en_air and balle_en_air and dist_balle <= config.DIST_AIR_BALLE_UU:
                 prev_t = st.temps_air_balle
                 st.temps_air_balle = min(config.FENETRE_AIR_MAX_SEC, st.temps_air_balle + dt)
                 if st.temps_air_balle > prev_t:
-                    # Micro-shaping continu léger pour encourager à décoller vers la balle
-                    r += W["temps_air_shaping_par_sec"] * dt
+                    val = W["temps_air_shaping_par_sec"] * dt
+                    r += val
+                    if det is not None:
+                        det["temps_air"] += val
 
-            # Lors d'une touche aérienne, on verse la part déjà méritée (jusqu'à 55 % du plafond, le reste sur but !)
-            if a_touche and voiture_en_air and balle_en_air and st.temps_air_balle > 0.15:
+            if act_air and a_touche and voiture_en_air and balle_en_air and st.temps_air_balle > 0.15:
                 cible_touche = (W["temps_air_max"] * 0.55) * (st.temps_air_balle / config.FENETRE_AIR_MAX_SEC)
                 if cible_touche > st.air_bonus_deja_verse:
-                    r += cible_touche - st.air_bonus_deja_verse
+                    val = cible_touche - st.air_bonus_deja_verse
+                    r += val
                     st.air_bonus_deja_verse = cible_touche
+                    if det is not None:
+                        det["temps_air"] += val
 
             # -----------------------------------------------------------------
-            # 3. RESET SUR LE PLAFOND (+2.0) & RESET SUR LA BALLE (+5.0)
-            #    & UTILISER SON FLIP APRÈS UN RESET (+4.0)
+            # 3. RESET PLAFOND (+2.0), RESET BALLE (+5.0) & FLIP POST-RESET (+4.0)
             # -----------------------------------------------------------------
             regain_flip = (not st.prev_has_flip and has_flip) or (st.prev_has_jumped and not has_jumped and n_wheels >= 3)
 
-            # 3a. Ceiling Reset (+2.0) : 3+ roues au plafond, voiture sur le dos, balle dans un rayon jouable
             au_plafond = cz >= (CEILING_Z - 160.0) and float(phys.up[2]) < -0.5 and n_wheels >= 3
             if (
                 au_plafond
@@ -300,9 +363,12 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
             ):
                 st.cd_reset_plafond = config.COOLDOWN_RESET_PLAFOND_SEC
                 st.reset_en_attente_sec = config.FENETRE_UTILISATION_RESET_SEC
-                r += W["reset_plafond"]
+                if act_ceil:
+                    val = W["reset_plafond"]
+                    r += val
+                    if det is not None:
+                        det["reset_plafond"] += val
 
-            # 3b. Ball Flip Reset (+5.0) : en plein air hors sol/murs/plafond, 4 roues sur la balle
             en_air_libre = (
                 cz > 160.0
                 and cz < (CEILING_Z - 160.0)
@@ -319,10 +385,12 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
                 st.cd_reset_balle = config.COOLDOWN_RESET_BALLE_SEC
                 st.reset_en_attente_sec = config.FENETRE_UTILISATION_RESET_SEC
                 st.temps_depuis_touche = 0.0
-                r += W["reset_balle"]
+                if act_ball_r:
+                    val = W["reset_balle"]
+                    r += val
+                    if det is not None:
+                        det["reset_balle"] += val
 
-            # 3c. Utiliser son flip après un reset (+4.0) :
-            # Déclenche une fenêtre de 0.35 s dès que le flip est lancé après un reset -> payé si contact balle !
             vient_de_flipper = (is_flipping and not st.prev_is_flipping) or (
                 st.prev_has_flip and not has_flip and not on_ground
             )
@@ -332,15 +400,18 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
 
             if st.flip_post_reset_en_cours_sec > 0.0 and a_touche:
                 st.flip_post_reset_en_cours_sec = 0.0
-                r += W["utiliser_flip_reset"]
+                if act_use_r:
+                    val = W["utiliser_flip_reset"]
+                    r += val
+                    if det is not None:
+                        det["utiliser_flip_reset"] += val
 
-            # Si on retombe au sol sans utiliser le reset, on annule l'attente
             if on_ground and cz < 80.0:
                 st.reset_en_attente_sec = 0.0
                 st.flip_post_reset_en_cours_sec = 0.0
 
             # -----------------------------------------------------------------
-            # 4. WAVE DASH (+3.0) : atterrissage post-flip au sol avec vrai gain de vitesse utile
+            # 4. WAVE DASH (+3.0)
             # -----------------------------------------------------------------
             if (
                 st.cd_wavedash <= 0.0
@@ -353,19 +424,26 @@ class MaRecompense(RewardFunction[AgentID, GameState, float]):
                 delta_v = speed_h - st.prev_speed_h
                 if delta_v > 180.0 and (vit_vers_balle > -0.05 or speed_h > 950.0):
                     st.cd_wavedash = config.COOLDOWN_WAVEDASH_SEC
-                    r += W["wave_dash"]
+                    if act_wd:
+                        val = W["wave_dash"]
+                        r += val
+                        if det is not None:
+                            det["wave_dash"] += val
 
             # -----------------------------------------------------------------
-            # 5. MARQUER (+10.0) / ENCAISSER (-10.0) + VITESSE BUT (+6.0) + AIR TIME RESTANT
+            # 5. MARQUER (+30.0) / ENCAISSER (-30.0) + VITESSE BUT (+6.0) — PERSISTENT TOUJOURS
             # -----------------------------------------------------------------
             if state.goal_scored:
                 if state.scoring_team == car.team_num:
                     r += W["marquer"]
                     r += W["vitesse_but_max"] * min(1.0, ball_speed / config.VITESSE_BUT_REF_UU)
-                    if st.temps_air_balle > 0.15:
+                    if act_air and st.temps_air_balle > 0.15:
                         cible_but = W["temps_air_max"] * (st.temps_air_balle / config.FENETRE_AIR_MAX_SEC)
                         if cible_but > st.air_bonus_deja_verse:
-                            r += cible_but - st.air_bonus_deja_verse
+                            val = cible_but - st.air_bonus_deja_verse
+                            r += val
+                            if det is not None:
+                                det["temps_air"] += val
                 else:
                     r += W["encaisser"]
 

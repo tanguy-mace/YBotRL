@@ -5,17 +5,11 @@ Projet Rocket League RL 1v1 Self-Play construit depuis `RL-template`, conçu pou
 ## Architecture & Paramètres clés
 - **Modèle (`modele.py`)** : ResNet-MLP Pre-Norm (`dim = 336`, `2` blocs résiduels, `SiLU`, `LayerNorm` cachée uniquement, initialisation orthogonale, logits directs, autocast `bfloat16`) → **`~1,02 M` paramètres AU TOTAL** (`525 k` Actor + `494 k` Critic).
 - **Simulation (`env_jeu.py`)** : `TICK_SKIP = 6` (`20 Hz`, `50 ms`/step), observation `115D` symétrique pré-allouée, `92` actions (incluant les 2 stalls freestyle), 65 % matchs/kickoffs 1v1 + 35 % drills mécaniques (*wall-to-air*, *ceiling reset*, *ball reset*, *save/shot*).
-- **Récompenses (`recompenses.py`, complètes dès le step 0 + anti-touch-farming)** :
-  - Toucher la balle : **`+1.0`** *(actif jusqu'à `30 %` de buts en éval, puis désactivé définitivement)*
-  - Toucher vers les buts adverses : jusqu'à **`+2.0`** supplémentaires
-  - Marquer / Encaisser : **`+30.0`** / **`-30.0`**
-  - Arrêter un tir (Save) : **`+3.0`**
-  - Vitesse de la balle sur but : jusqu'à **`+6.0`** *(normalisé sur 126 km/h)*
-  - Temps en l'air proche de la balle : jusqu'à **`+4.5`** *(versé sur touche aérienne / but + micro-guide 0.15/s)*
-  - Reset sur le plafond : **`+2.0`** *(cooldown 2.5 s)*
-  - Reset sur la balle : **`+5.0`** *(cooldown 0.6 s)*
-  - Utiliser son flip après un reset : **`+4.0`**
-  - Wave dash utile : **`+3.0`** *(gain +Δv > 180 uu/s vers le jeu, cooldown 2.0 s)*
+- **Récompenses évolutives par auto-pruning (`recompenses.py` + `entrainer.py`)** :
+  - **Règle d'auto-suppression** : toutes les récompenses ci-dessous démarrent actives dès le step 0 ; à chaque évaluation (`20` épisodes = `40` épisodes-agents), si une récompense hors but cumule **plus qu'un but (`> 30.0`) dans au moins `30 %` des cas**, elle est **supprimée définitivement** (synchronisée vers tous les workers via `exports/reward_state.json`, 0 impact SPS).
+  - **Persistent toujours** : Marquer (**`+30.0`**), Encaisser (**`-30.0`**) et Vitesse de la balle sur but (jusqu'à **`+6.0`**).
+  - **Composantes surveillées (auto-élaguées si reward-hacking)** :
+    - `toucher_balle` (**`+1.0`**), `toucher_vers_cage` (jusqu'à **`+2.0`**), `arret_tir` (**`+3.0`**), `temps_air` (jusqu'à **`+4.5`**), `reset_plafond` (**`+2.0`**), `reset_balle` (**`+5.0`**), `utiliser_flip_reset` (**`+4.0`**), `wave_dash` (**`+3.0`**), `approcher_balle` (`0.02`), `boost_ramasse` (`0.40`).
 
 ## Commandes
 ```bash
