@@ -1,11 +1,16 @@
-"""Entraînement PPO 1v1 Self-Play Haute Vitesse pour YBot (~1 M params total, TICK_SKIP=6, 20 Hz).
+"""Entraînement Double Modèle en 2 Phases — YBotRL v2.0.1 (Prédicteur T+1..10s + Décision PPO).
 
-Optimisations de débit pour viser 25 000 - 30 000 SPS sur Ryzen 7 5700X + RTX 5060 Blackwell :
-  - ResNet-MLP compact (~1,02 M paramètres AU TOTAL : 525k Actor + 494k Critic, dim=336 aligné 16).
-  - Tensor Cores BF16 + TF32 (`torch.set_float32_matmul_precision("high")`) + logits directs.
-  - Inférence 100 % batchée en 1 seul appel GPU par step (`PPOAgentController` natif, `min_frac=0.70`).
-  - Purge automatique + export immédiat du modèle vierge (step 0) -> vrai départ de zéro garanti.
-  - Compatible RL Forge (`--n-proc`, `--minutes`, `--run-name`) & sessions multi-jours (`timestep_limit=1T`).
+Fonctionnement :
+  - **Modèle 1 (`PredicteurTrajectoire`)** : entraîné EN PERMANENCE sur chaque batch de trajectoires PPO
+    via `ProcesseurTrajectoiresV2` (sous-classe propre de `GAETrajectoryProcessor`), avec split 90/10
+    par trajectoire sans fuite temporelle. Prédit balle (x, y, z) + adversaire (x, y, z) à +1s .. +10s.
+  - **Phase 1** : le Modèle 2 (décisionnel) reçoit `[obs_115, zeros(60)]` (zéro impact des prédictions)
+    et s'entraîne avec les récompenses classiques anti-hacking (`marquer +30`, `encaisser -30`,
+    `toucher_balle +1` auto-pruned, `arreter_but +5` anti-self-pass, `tir_cadre_rate -3`).
+  - **Passage automatique en Phase 2** : dès que le Modèle 1 atteint son taux de réussite cible
+    dans la marge d'erreur physique (sur validation hors échantillon, confirmé de façon stable),
+    `ContexteDeuxPhases.phase` bascule à `2` : les décisions et la fonction de valeur reçoivent
+    désormais `[obs_115, predicteur(obs_115)]`, tandis que le Modèle 1 continue de s'entraîner en continu.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ import json
 import math
 import shutil
 import time
-from typing import Any, Dict, List, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -56,10 +61,17 @@ from torch.utils.tensorboard import SummaryWriter
 import config
 from env_jeu import NB_ACTIONS, TAILLE_OBSERVATION, creer_environnement
 from modele import (
+    ContexteDeuxPhases,
     charger_modele,
     choisir_action,
     creer_resnet_actor_critic,
     sauvegarder_modele,
+)
+from predicteur import (
+    EntraineurPredicteur,
+    MetriquesPredicteur,
+    PredicteurTrajectoire,
+    ecrire_etat_phase,
 )
 
 torch.set_float32_matmul_precision("high")
@@ -81,6 +93,7 @@ def _ecrire_etat_recompenses(
     tmp.write_text(
         json.dumps(
             {
+                "version": config.VERSION_YBOT,
                 "seuil_but": abs(float(config.RECOMPENSES["marquer"])),
                 "seuil_cas_pct": float(config.SEUIL_PRUNING_CAS_PCT),
                 "actives": {k: bool(actives.get(k, True)) for k in config.COMPOSANTES_AUTO_PRUNING},
@@ -100,11 +113,7 @@ def verifier_et_elaguer_recompenses(
     cumul_moyen: Dict[str, float],
     seuil_cas_pct: float = config.SEUIL_PRUNING_CAS_PCT,
 ) -> List[Tuple[str, float, float]]:
-    """Supprime définitivement toute composante qui dépasse le but dans >= `seuil_cas_pct` % des cas.
-
-    Modifie `actives` en place et retourne la liste des nouvelles composantes supprimées :
-    `[(nom_composante, taux_depassement_pct, cumul_moyen), ...]`.
-    """
+    """Supprime définitivement toute composante qui dépasse le but dans >= `seuil_cas_pct` % des cas."""
     nouvelles: List[Tuple[str, float, float]] = []
     for comp in config.COMPOSANTES_AUTO_PRUNING:
         if not actives.get(comp, True):
@@ -117,7 +126,7 @@ def verifier_et_elaguer_recompenses(
 
 
 def trouver_dernier_checkpoint() -> str | None:
-    """Retourne le dossier du checkpoint PPO le plus avancé (celui contenant `ppo_agent.json`)."""
+    """Retourne le dossier du checkpoint PPO le plus avancé (contenant `ppo_agent.json`)."""
     if not config.DOSSIER_CHECKPOINTS.exists():
         return None
     meilleur_dir: str | None = None
@@ -160,6 +169,19 @@ def reinitialiser_artefacts_zero() -> None:
     config.CHEMIN_HISTORIQUE.write_text("[]", encoding="utf-8")
     actives_init = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
     _ecrire_etat_recompenses(actives=actives_init, supprimees={}, timesteps=0)
+    ecrire_etat_phase(phase=1, metriques=MetriquesPredicteur(phase_active=1), timesteps=0)
+
+
+class ProcesseurTrajectoiresV2(GAETrajectoryProcessor):
+    """Hook non intrusif sur `GAETrajectoryProcessor` pour entraîner le Modèle 1 sur chaque batch de trajectoires."""
+
+    def __init__(self, on_trajectories: Callable[[List[Any]], None]) -> None:
+        super().__init__()
+        self._on_trajectories = on_trajectories
+
+    def process_trajectories(self, trajectories: List[Any]):
+        self._on_trajectories(trajectories)
+        return super().process_trajectories(trajectories)
 
 
 @torch.no_grad()
@@ -168,7 +190,7 @@ def evaluer_self_play(
     nb_episodes: int = 20,
     actives: Dict[str, bool] | None = None,
 ) -> Dict[str, Any]:
-    """Évalue le modèle en 1v1 sur CPU (0 Mo VRAM) et détecte chaque récompense qui dépasse un but."""
+    """Évalue le modèle décisionnel (+ prédicteur si Phase 2) en 1v1 CPU et détecte tout reward hacking."""
     modele, _ = charger_modele(chemin_modele, device="cpu")
     env = creer_environnement(render=False)
     env.reward_fn._enregistrer_details = True
@@ -179,10 +201,10 @@ def evaluer_self_play(
     buts = 0
     ep_avec_touche = 0
     vitesses_buts: List[float] = []
-    vitesses_touches: List[float] = []
-    somme_vit_voiture_kmh = 0.0
     steps_totaux = 0
     steps_air = 0
+    saves = 0
+    tirs_cadres_rates = 0
 
     nb_agent_eps = 0
     depassements: Dict[str, int] = {k: 0 for k in config.COMPOSANTES_AUTO_PRUNING}
@@ -194,22 +216,15 @@ def evaluer_self_play(
             obs = env.reset()
             agents = sorted(obs.keys())
             a_touche_ep = False
-            prev_bvel = np.asarray(env.state.ball.linear_velocity, dtype=np.float32).copy()
             for _ in range(max_steps):
-                # Politique stochastique = comportement réel collecté par PPO (détecte fidèlement le farming)
                 actions = {ag: choisir_action(modele, obs[ag], deterministe=False) for ag in agents}
                 obs, _, term, trunc = env.step(actions)
                 st = env.state
-                cur_bvel = np.asarray(st.ball.linear_velocity, dtype=np.float32)
-                delta_b_kmh = float(np.linalg.norm(cur_bvel - prev_bvel)) * 0.036
-                prev_bvel = cur_bvel.copy()
                 for ag in agents:
                     car = st.cars[ag]
                     steps_totaux += 1
-                    somme_vit_voiture_kmh += float(np.linalg.norm(car.physics.linear_velocity)) * 0.036
                     if car.ball_touches > 0:
                         a_touche_ep = True
-                        vitesses_touches.append(delta_b_kmh)
                     if not car.on_ground and float(car.physics.position[2]) >= config.HAUTEUR_AIR_VOITURE_UU:
                         steps_air += 1
                 if any(term.values()) or any(trunc.values()):
@@ -218,7 +233,6 @@ def evaluer_self_play(
                         vitesses_buts.append(float(np.linalg.norm(st.ball.linear_velocity)) * 0.036)
                     break
 
-            # Bilan par agent-épisode pour chaque composante active : dépasse-t-elle la valeur d'un but ?
             for ag in agents:
                 nb_agent_eps += 1
                 cumuls = env.reward_fn.cumuls_episode.get(ag, {})
@@ -227,6 +241,9 @@ def evaluer_self_play(
                     sommes_comp[comp] += val
                     if val > seuil_but:
                         depassements[comp] += 1
+                cnt = env.reward_fn.compteurs_episode.get(ag, {})
+                saves += int(cnt.get("saves", 0))
+                tirs_cadres_rates += int(cnt.get("tirs_cadres_rates", 0))
 
             if a_touche_ep:
                 ep_avec_touche += 1
@@ -238,9 +255,9 @@ def evaluer_self_play(
         "taux_buts_pct": round(100.0 * buts / max(1, nb_episodes), 1),
         "taux_touches_pct": round(100.0 * ep_avec_touche / max(1, nb_episodes), 1),
         "vitesse_tir_moy_kmh": round(float(np.mean(vitesses_buts)) if vitesses_buts else 0.0, 1),
-        "vitesse_touche_moy_kmh": round(float(np.mean(vitesses_touches)) if vitesses_touches else 0.0, 1),
-        "vitesse_voiture_moy_kmh": round(somme_vit_voiture_kmh / max(1, steps_totaux), 1),
         "air_time_pct": round(100.0 * steps_air / max(1, steps_totaux), 1),
+        "saves": float(saves),
+        "tirs_cadres_rates": float(tirs_cadres_rates),
         "depassement_but_pct": {
             k: round(100.0 * depassements[k] / denom, 1) for k in config.COMPOSANTES_AUTO_PRUNING
         },
@@ -251,14 +268,23 @@ def evaluer_self_play(
 
 
 class SuiviYBot(PPOMetricsLogger):
-    """Logger PPO haute performance : schedule cosinus, auto-pruning anti-reward-hacking & exports live."""
+    """Logger double modèle v2.0.1 : schedule cosinus, suivi Prédicteur + Phase 1/2, auto-pruning & exports."""
 
-    def __init__(self, duree_minutes: float, run_name: str, reprendre: bool = False) -> None:
+    def __init__(
+        self,
+        duree_minutes: float,
+        run_name: str,
+        contexte_phase: ContexteDeuxPhases,
+        entraineur_pred: EntraineurPredicteur,
+        reprendre: bool = False,
+    ) -> None:
         super().__init__()
         self.duree_sec = max(6.0, duree_minutes * 60.0)
         self.t_debut = time.monotonic()
         self.t_dernier_export = self.t_debut
         self._premier_export_fait = False
+        self.contexte_phase = contexte_phase
+        self.entraineur_pred = entraineur_pred
         self.recompenses_actives: Dict[str, bool] = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
         self.recompenses_supprimees: Dict[str, Dict[str, Any]] = {}
         self.derniers_steps = 0
@@ -305,18 +331,32 @@ class SuiviYBot(PPOMetricsLogger):
         if self.actor_ref is None:
             return
         ecoule_min = (time.monotonic() - self.t_debut) / 60.0
+        mp = self.entraineur_pred.dernieres_metriques
+        phase_cur = self.contexte_phase.phase
+
         sauvegarder_modele(
             self.actor_ref,
             chemin=config.CHEMIN_MODELE,
-            infos={"etiquette": etiquette, "timesteps": self.derniers_steps, "minutes_ecoulees": round(ecoule_min, 2)},
+            infos={
+                "version": config.VERSION_YBOT,
+                "etiquette": etiquette,
+                "phase": phase_cur,
+                "timesteps": self.derniers_steps,
+                "minutes_ecoulees": round(ecoule_min, 2),
+            },
+            predicteur=self.entraineur_pred.modele,
+            phase=phase_cur,
         )
+        self.entraineur_pred.sauvegarder_etat(timesteps=self.derniers_steps)
+        ecrire_etat_phase(phase=phase_cur, metriques=mp, timesteps=self.derniers_steps)
+
         stats = evaluer_self_play(
             str(config.CHEMIN_MODELE),
             nb_episodes=nb_eval,
             actives=self.recompenses_actives,
         )
 
-        # Auto-suppression de toute récompense qui dépasse le but (>= 30 % des épisodes-agents)
+        # Auto-suppression de toute récompense qui dépasse le but (>= 30 % des cas)
         nouvelles = verifier_et_elaguer_recompenses(
             actives=self.recompenses_actives,
             depassement_but_pct=stats["depassement_but_pct"],
@@ -347,24 +387,42 @@ class SuiviYBot(PPOMetricsLogger):
 
         nb_actives = sum(1 for v in self.recompenses_actives.values() if v)
         infos = {
+            "version": config.VERSION_YBOT,
             "etiquette": etiquette,
+            "phase": phase_cur,
             "timesteps": self.derniers_steps,
             "minutes_ecoulees": round(ecoule_min, 2),
+            "pred_reussite_pct": mp.taux_reussite_pct,
+            "pred_err_1s_uu": mp.err_1s_uu,
+            "pred_err_5s_uu": mp.err_5s_uu,
+            "pred_err_10s_uu": mp.err_10s_uu,
+            "pred_loss_val": mp.loss_val,
             "recompenses_actives": dict(self.recompenses_actives),
             "recompenses_supprimees": list(self.recompenses_supprimees.keys()),
             **stats,
         }
-        sauvegarder_modele(self.actor_ref, chemin=config.CHEMIN_MODELE, infos=infos)
+        sauvegarder_modele(
+            self.actor_ref,
+            chemin=config.CHEMIN_MODELE,
+            infos=infos,
+            predicteur=self.entraineur_pred.modele,
+            phase=phase_cur,
+        )
 
         self.historique.append(infos)
         config.CHEMIN_HISTORIQUE.write_text(json.dumps(self.historique, indent=2), encoding="utf-8")
 
         self._writer.add_scalar("Eval/Taux_Buts_Pct", stats["taux_buts_pct"], self.derniers_steps)
         self._writer.add_scalar("Eval/Vitesse_But_Kmh", stats["vitesse_tir_moy_kmh"], self.derniers_steps)
-        self._writer.add_scalar("Eval/Vitesse_Touche_Kmh", stats["vitesse_touche_moy_kmh"], self.derniers_steps)
-        self._writer.add_scalar("Eval/Vitesse_Voiture_Kmh", stats["vitesse_voiture_moy_kmh"], self.derniers_steps)
         self._writer.add_scalar("Eval/Air_Time_Pct", stats["air_time_pct"], self.derniers_steps)
+        self._writer.add_scalar("Eval/Saves", stats["saves"], self.derniers_steps)
+        self._writer.add_scalar("Eval/Tirs_Cadres_Rates", stats["tirs_cadres_rates"], self.derniers_steps)
         self._writer.add_scalar("Eval/NbRecompensesActives", float(nb_actives), self.derniers_steps)
+        self._writer.add_scalar("Phase/Active", float(phase_cur), self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Reussite_Pct", mp.taux_reussite_pct, self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Err_1s_UU", mp.err_1s_uu, self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Err_5s_UU", mp.err_5s_uu, self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Err_10s_UU", mp.err_10s_uu, self.derniers_steps)
         for comp in config.COMPOSANTES_AUTO_PRUNING:
             self._writer.add_scalar(f"RewardActive/{comp}", 1.0 if self.recompenses_actives[comp] else 0.0, self.derniers_steps)
             self._writer.add_scalar(f"RewardOverGoalPct/{comp}", float(stats["depassement_but_pct"].get(comp, 0.0)), self.derniers_steps)
@@ -374,8 +432,9 @@ class SuiviYBot(PPOMetricsLogger):
         print(
             f"\n>>> [{etiquette} | {ecoule_min:.1f} min | {self.derniers_steps:,} steps] "
             f"Buts: {stats['taux_buts_pct']:.1f}% | Touches: {stats['taux_touches_pct']:.1f}% | "
-            f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Impulsion: {stats['vitesse_touche_moy_kmh']:.1f} km/h | "
-            f"VitCar: {stats['vitesse_voiture_moy_kmh']:.1f} km/h | Air: {stats['air_time_pct']:.1f}% | "
+            f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Phase: {phase_cur} | "
+            f"Pred: {mp.taux_reussite_pct:.1f}% (1s={mp.err_1s_uu:.0f}uu, 5s={mp.err_5s_uu:.0f}uu, 10s={mp.err_10s_uu:.0f}uu) | "
+            f"Saves: {int(stats['saves'])} | TirsRatés: {int(stats['tirs_cadres_rates'])} | "
             f"RewActives: {nb_actives}/{len(config.COMPOSANTES_AUTO_PRUNING)} (suppr: {pruned_txt})",
             flush=True,
         )
@@ -390,6 +449,7 @@ class SuiviYBot(PPOMetricsLogger):
         restant = max(0.0, self.duree_sec - ecoule)
         prog = min(1.0, max(0.0, ecoule / self.duree_sec))
         lr_cur, ent_cur = self._appliquer_schedule(prog)
+        mp = self.entraineur_pred.dernieres_metriques
 
         for groupe, contenu in metrics.items():
             if isinstance(contenu, dict):
@@ -398,6 +458,10 @@ class SuiviYBot(PPOMetricsLogger):
                         self._writer.add_scalar(f"{groupe}/{cle}", float(val), self.derniers_steps)
         self._writer.add_scalar("Schedule/LR", lr_cur, self.derniers_steps)
         self._writer.add_scalar("Schedule/EntropyCoef", ent_cur, self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Loss_Train", mp.loss_train, self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Loss_Val", mp.loss_val, self.derniers_steps)
+        self._writer.add_scalar("Predicteur/Reussite_Pct", mp.taux_reussite_pct, self.derniers_steps)
+        self._writer.add_scalar("Phase/Active", float(self.contexte_phase.phase), self.derniers_steps)
         self._writer.flush()
 
         timing = metrics.get("Timing", {})
@@ -409,7 +473,8 @@ class SuiviYBot(PPOMetricsLogger):
         print(
             f"[{ecoule / 60.0:5.1f}/{self.duree_sec / 60.0:.1f} min | {prog * 100:4.1f}% | reste {restant / 60.0:4.1f}m] "
             f"steps={self.derniers_steps:>10,} | SPS={sps:>7,.0f} | return_ep={ret_ep:>7.2f} | "
-            f"entropie={ent:.2f} | lr={lr_cur:.1e}",
+            f"entropie={ent:.2f} | P{self.contexte_phase.phase} | "
+            f"pred={mp.taux_reussite_pct:4.1f}% (1s:{mp.err_1s_uu:4.0f}uu)",
             flush=True,
         )
 
@@ -428,7 +493,7 @@ class SuiviYBot(PPOMetricsLogger):
 
 
 def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bool = False) -> None:
-    """Lance YBot (de zéro par défaut, ou reprise exacte du dernier checkpoint avec `--reprendre`)."""
+    """Lance YBot v2.0.1 (Prédicteur T+1..10s permanent + Décision PPO en 2 phases)."""
     ckpt_load: str | None = None
     if reprendre:
         ckpt_load = trouver_dernier_checkpoint()
@@ -443,23 +508,73 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bo
 
     seed = int(time.time_ns() % (2**31 - 1))
     device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
-    suivi = SuiviYBot(duree_minutes=duree_minutes, run_name=run_name, reprendre=reprendre)
+    device = torch.device(device_str)
+
+    # --- Modèle 1 : Prédicteur de trajectoires futures (T+1s .. T+10s) ---
+    predicteur = PredicteurTrajectoire(
+        taille_entree=TAILLE_OBSERVATION,
+        nb_checkpoints=config.NB_CHECKPOINTS_PRED,
+        dim=config.PRED_DIM,
+        nb_blocs=config.PRED_BLOCS,
+    ).to(device)
+    entraineur_pred = EntraineurPredicteur(modele=predicteur, device=device, phase_initiale=1)
+    if reprendre and entraineur_pred.charger_etat():
+        print(
+            f"[REPRISE] Prédicteur restauré (phase={entraineur_pred.phase}, maj={entraineur_pred.nb_mises_a_jour})",
+            flush=True,
+        )
+
+    contexte_phase = ContexteDeuxPhases(predicteur=predicteur, phase=entraineur_pred.phase)
+    suivi = SuiviYBot(
+        duree_minutes=duree_minutes,
+        run_name=run_name,
+        contexte_phase=contexte_phase,
+        entraineur_pred=entraineur_pred,
+        reprendre=reprendre,
+    )
+
+    def on_trajectories(trajectoires: List[Any]) -> None:
+        """Exécuté à chaque itération PPO : entraîne le Modèle 1 en permanence et vérifie la bascule Phase 1 -> 2."""
+        ts_cur = int(suivi.controller_ref.cumulative_timesteps) if suivi.controller_ref is not None else suivi.derniers_steps
+        mp = entraineur_pred.entrainer_sur_trajectoires(trajectoires, timesteps_actuels=ts_cur)
+        if mp.bascule_phase2 and contexte_phase.phase < 2:
+            contexte_phase.phase = 2
+            ecrire_etat_phase(phase=2, metriques=mp, timesteps=ts_cur)
+            entraineur_pred.sauvegarder_etat(timesteps=ts_cur)
+            print(
+                f"\n================================================================================\n"
+                f"=== PASSAGE AUTOMATIQUE EN PHASE 2 à {ts_cur:,} steps ! ===\n"
+                f"  Prédicteur validé : réussite={mp.taux_reussite_pct:.1f}% (>= {config.PRED_SEUIL_REUSSITE_PCT:.0f}%), "
+                f"err_1s={mp.err_1s_uu:.0f} uu, err_5s={mp.err_5s_uu:.0f} uu, err_10s={mp.err_10s_uu:.0f} uu.\n"
+                f"  Le modèle décisionnel (Actor + Critic) intègre désormais les prévisions T+1..10s\n"
+                f"  en plus des 115 données du jeu, tandis que le prédicteur continue de s'entraîner.\n"
+                f"================================================================================\n",
+                flush=True,
+            )
 
     def creer_reseaux(
         obs_space: tuple[str, int],
         action_space: tuple[str, int],
         dtype: _dtype,
-        device: _device,
+        dev: _device,
         agent_controller: str | None,
     ) -> ActorCritic[str, np.ndarray, np.ndarray]:
-        actor, critic = creer_resnet_actor_critic(obs_space[1], action_space[1], dtype, device)
+        actor, critic = creer_resnet_actor_critic(
+            obs_space[1],
+            action_space[1],
+            dtype,
+            dev,
+            contexte=contexte_phase,
+            taille_prediction=config.TAILLE_PREDICTION,
+        )
         suivi.actor_ref = actor
         if not reprendre:
-            # Export immédiat du modèle vierge (step 0) uniquement lors d'un vrai départ de zéro
             sauvegarder_modele(
                 actor,
                 chemin=config.CHEMIN_MODELE,
-                infos={"etiquette": "Départ zéro (step 0)", "timesteps": 0, "minutes_ecoulees": 0.0},
+                infos={"version": config.VERSION_YBOT, "etiquette": "Départ zéro (Phase 1)", "phase": 1, "timesteps": 0, "minutes_ecoulees": 0.0},
+                predicteur=predicteur,
+                phase=1,
             )
         log_actor_critic_parameter_counts(actor, critic, agent_controller)
         return SeparateActorCritic(actor, critic)
@@ -524,22 +639,25 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bo
         agent_controller_save_folder=str(config.DOSSIER_CHECKPOINTS),
     )
 
+    n_pred_params = sum(p.numel() for p in predicteur.parameters())
     mode_txt = f"reprise checkpoint {ckpt_load}" if reprendre else "départ garanti de zéro"
     print(
-        f"=== YBot v1.1.1 | 1v1 Self-Play Minimaliste Anti-Hacking (~1 M params, TICK_SKIP={config.TICK_SKIP} / {120 // config.TICK_SKIP} Hz) ===\n"
-        f"  Durée      : {duree_minutes / 60.0:.2f} h ({duree_minutes:.1f} min)\n"
-        f"  Arènes     : {nb_arenes} matchs 1v1 ({nb_arenes * 2} voitures) | Device : {device_str} (BF16={config.USE_BF16_AMP})\n"
-        f"  Réseau     : ResNet-MLP {TAILLE_OBSERVATION}D -> {config.RESNET_BLOCS}×Bloc({config.RESNET_DIM}) (~1.02 M params total) -> {NB_ACTIONS} actions\n"
-        f"  PPO / GAE  : gamma={config.GAE_GAMMA}, batch={config.BATCH_SIZE:,}, epochs={config.EPOCHS_PPO}, minibatches={config.NB_MINIBATCHES}\n"
-        f"  Récompenses: But ±30 (persiste toujours) + touche pure (+1, auto-pruned) + impulsion contact (<=+2) + vitesse centrée & vers balle\n"
-        f"  Export 3D  : {config.CHEMIN_MODELE} ({mode_txt})\n",
+        f"=== YBot v{config.VERSION_YBOT} | Double Modèle 2 Phases (Prédicteur T+1..10s + Décision PPO, TICK_SKIP={config.TICK_SKIP}) ===\n"
+        f"  Durée       : {duree_minutes / 60.0:.2f} h ({duree_minutes:.1f} min) | Phase initiale : {contexte_phase.phase}\n"
+        f"  Arènes      : {nb_arenes} matchs 1v1 ({nb_arenes * 2} voitures) | Device : {device_str}\n"
+        f"  Modèle 1    : Prédicteur 115D -> 60D (10×1s balle+adv, {n_pred_params:,} params, entraînement PERMANENT)\n"
+        f"  Modèle 2    : Décision 175D (115D + 60D neutre en P1 / prédictions en P2) -> {NB_ACTIONS} actions\n"
+        f"  Bascule P2  : réussite >= {config.PRED_SEUIL_REUSSITE_PCT:.0f}% & err_1s <= {config.PRED_SEUIL_ERR_1S_MAX_UU:.0f} uu "
+        f"({config.PRED_VALIDATIONS_CONSECUTIVES}× consécutives après {config.PRED_MIN_STEPS_PHASE1:,} steps)\n"
+        f"  Récompenses : But ±30 | Save +5 (anti-self-pass, max 2/ép) | Touche +1 (auto-pruned) | Tir cadré raté -3\n"
+        f"  Export 3D   : {config.CHEMIN_MODELE} ({mode_txt})\n",
         flush=True,
     )
 
     controller = PPOAgentController(
         actor_critic_factory=creer_reseaux,
         optimizers_factory=creer_optimiseurs,
-        experience_buffer=NumpyExperienceBuffer(GAETrajectoryProcessor()),
+        experience_buffer=NumpyExperienceBuffer(ProcesseurTrajectoiresV2(on_trajectories)),
         metrics_logger=suivi,
         obs_standardizer=None,
     )
@@ -560,13 +678,13 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bo
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="YBot — 1v1 Freestyle Haute Vitesse (~1 M params, TICK_SKIP=6)")
-    parser.add_argument("--n-proc", type=int, default=config.NB_ARENES_DEFAUT, help="Cœurs CPU alloués (multipliés x2.0 en arènes, max 32)")
-    parser.add_argument("--exact-proc", action="store_true", help="Utilise --n-proc comme nombre exact d'arènes sans multiplicateur")
+    parser = argparse.ArgumentParser(description="YBot v2.0.1 — Double Modèle 2 Phases (Prédicteur T+1..10s + Décision PPO)")
+    parser.add_argument("--n-proc", type=int, default=config.NB_ARENES_DEFAUT, help="Cœurs CPU alloués (x2.0 en arènes, max 32)")
+    parser.add_argument("--exact-proc", action="store_true", help="Utilise --n-proc comme nombre exact d'arènes")
     parser.add_argument("--minutes", type=float, default=config.DUREE_MINUTES_DEFAUT, help="Durée totale en minutes")
     parser.add_argument("--heures", type=float, default=None, help="Durée totale en heures (remplace --minutes)")
-    parser.add_argument("--run-name", type=str, default="ybot_1v1", help="Nom de la session")
-    parser.add_argument("--reprendre", action="store_true", help="Reprend depuis le dernier checkpoint PPO sans purger")
+    parser.add_argument("--run-name", type=str, default="ybot_v2", help="Nom de la session")
+    parser.add_argument("--reprendre", action="store_true", help="Reprend depuis le dernier checkpoint PPO + Prédicteur")
     return parser.parse_args()
 
 
