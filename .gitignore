@@ -11,4 +11,5 @@ exports/*.pt.tmp
 exports/*.onnx
 exports/*.json
 shmem_flinks/
+archives/
 !exports/.gitkeep

@@ -1,4 +1,4 @@
-"""Tests unitaires YBot : ~1 M params total, TICK_SKIP=6, obs 115D symétrique & toutes les récompenses."""
+"""Tests unitaires YBot v1.1.1 : ~1 M params, TICK_SKIP=6, obs 115D symétrique & récompenses anti-hacking."""
 
 from __future__ import annotations
 
@@ -89,77 +89,114 @@ def test_symetrie_obs_115d_et_export_portable(tmp_path):
         env.close()
 
 
-def test_touches_vers_cage_save_et_vitesse_but():
+def test_touche_sans_direction_impulsion_vitesse_et_but(tmp_path, monkeypatch):
+    """Vérifie : touche indépendante de la direction, impulsion ||Δv|| anti-micro-touche, vitesse & but ±30."""
+    monkeypatch.setattr(config, "CHEMIN_ETAT_RECOMPENSES", tmp_path / "reward_state.json")
     env = creer_environnement(render=False)
     try:
         st, agents, blue_id, orange_id = _reset_base(env)
-        rf = MaRecompense(dt_step=0.05)
+        rf = MaRecompense(dt_step=0.05, enregistrer_details=True)
         st.goal_scored = False
 
-        # 1. Touche balle vers la cage adverse -> ~+1.0 + ~+2.0 = ~+3.0
-        st.ball.position = np.array([0.0, 1000.0, 120.0], dtype=np.float32)
-        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
         cb = st.cars[blue_id]
-        cb.physics.position = np.array([0.0, 800.0, 17.0], dtype=np.float32)
+        cb.physics.position = np.array([0.0, 0.0, 17.0], dtype=np.float32)
         cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
+        cb.demo_respawn_timer = 0.0
+        st.ball.position = np.array([0.0, 200.0, 93.15], dtype=np.float32)
+
+        # 1. Touche forte vers l'avant (+Y) vs vers le côté (-X) -> récompense IDENTIQUE (aucune direction imposée !)
+        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
         cb.ball_touches = 0
         _invalider_caches(st)
         rf.reset(agents, st, {})
-
-        st.ball.linear_velocity = np.array([0.0, 2600.0, 120.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([0.0, 2400.0, 0.0], dtype=np.float32)
         cb.ball_touches = 1
         _invalider_caches(st)
-        r_shot = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert 2.8 <= r_shot <= 3.1
+        r_avant = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        c_touche_av = rf.cumuls_episode[blue_id]["toucher_balle"]
+        c_imp_av = rf.cumuls_episode[blue_id]["vitesse_touche_balle"]
 
-        # 2. Arrêt d'un tir (Save = +3.0) devant notre cage (-Y)
-        st.ball.position = np.array([0.0, -3500.0, 150.0], dtype=np.float32)
-        st.ball.linear_velocity = np.array([0.0, -1500.0, 0.0], dtype=np.float32)
+        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
         cb.ball_touches = 0
         _invalider_caches(st)
         rf.reset(agents, st, {})
-
-        st.ball.linear_velocity = np.array([0.0, 800.0, 0.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([-2400.0, 0.0, 0.0], dtype=np.float32)
         cb.ball_touches = 1
         _invalider_caches(st)
-        r_save = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert r_save >= 4.0  # +1 touche +3 save (+ direction cage)
+        r_cote = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
+        c_touche_ct = rf.cumuls_episode[blue_id]["toucher_balle"]
+        c_imp_ct = rf.cumuls_episode[blue_id]["vitesse_touche_balle"]
 
-        # 3. But rapide (3500 uu/s = 126 km/h) -> +30 marquer + +6 vitesse = +36 ; Orange = -30
+        assert abs(c_touche_av - 1.0) < 1e-5 and abs(c_touche_ct - 1.0) < 1e-5
+        assert abs(c_imp_av - 2.0) < 1e-5 and abs(c_imp_ct - 2.0) < 1e-5
+        assert abs(r_avant - r_cote) < 1e-5
+
+        # 2. Anti-farming micro-touche : balle déjà à 2400 uu/s, effleurement (Δv = 0) -> vitesse_touche_balle = 0.0 !
+        st.ball.linear_velocity = np.array([0.0, 2400.0, 0.0], dtype=np.float32)
         cb.ball_touches = 0
+        _invalider_caches(st)
+        rf.reset(agents, st, {})
+        cb.ball_touches = 1
+        _invalider_caches(st)
+        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
+        assert abs(rf.cumuls_episode[blue_id]["toucher_balle"] - 1.0) < 1e-5
+        assert abs(rf.cumuls_episode[blue_id]["vitesse_touche_balle"]) < 1e-5
+
+        # 3. Cooldown anti-multi-tick : second contact immédiat (0.05 s < 0.15 s) rapporte 0
+        st.ball.linear_velocity = np.array([2400.0, 0.0, 0.0], dtype=np.float32)
+        cb.ball_touches = 1
+        _invalider_caches(st)
+        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
+        assert abs(rf.cumuls_episode[blue_id]["toucher_balle"] - 1.0) < 1e-5
+        assert abs(rf.cumuls_episode[blue_id]["vitesse_touche_balle"]) < 1e-5
+
+        # 4. Vitesse générale centrée : immobile < 0, supersonique > 0 (et bornée << but sur 70 s)
+        cb.ball_touches = 0
+        cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
+        _invalider_caches(st)
+        rf.reset(agents, st, {})
+        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
+        assert rf.cumuls_episode[blue_id]["vitesse_deplacement"] < 0.0
+
+        cb.physics.linear_velocity = np.array([0.0, 2300.0, 0.0], dtype=np.float32)
+        _invalider_caches(st)
+        rf.reset(agents, st, {})
+        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
+        v_step = rf.cumuls_episode[blue_id]["vitesse_deplacement"]
+        assert v_step > 0.0
+        assert v_step * (70.0 / 0.05) < config.RECOMPENSES["marquer"]  # Impossible de battre un but sur 70 s !
+        assert rf.cumuls_episode[blue_id]["vitesse_vers_balle"] > 0.0
+
+        # 5. But marqué (+30) / encaissé (-30)
+        cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
+        st.cars[orange_id].physics.linear_velocity = np.zeros(3, dtype=np.float32)
         st.ball.position = np.array([0.0, 5350.0, 300.0], dtype=np.float32)
-        st.ball.linear_velocity = np.array([0.0, 3500.0, 0.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([0.0, 2500.0, 0.0], dtype=np.float32)
         st.goal_scored = True
         _invalider_caches(st)
+        rf.appliquer_actives({k: False for k in config.COMPOSANTES_AUTO_PRUNING})
         rew = rf.get_rewards(agents, st, {a: True for a in agents}, {a: False for a in agents}, {})
-        assert 35.8 <= rew[blue_id] <= 36.2
-        assert -30.2 <= rew[orange_id] <= -29.8
+        assert abs(rew[blue_id] - 30.0) < 1e-5
+        assert abs(rew[orange_id] + 30.0) < 1e-5
     finally:
         env.close()
 
 
 def test_auto_pruning_reward_hacking_30_pct(tmp_path, monkeypatch):
-    """Vérifie la règle d'auto-suppression (>= 30 % des cas > but) et la persistance du but seul."""
-    # 1. Règle de décision pure (`verifier_et_elaguer_recompenses`)
+    """Vérifie la suppression automatique anti-reward-hacking (>= 30 % des cas > but) et la persistance du but."""
     actives = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
     dep = {k: 0.0 for k in config.COMPOSANTES_AUTO_PRUNING}
     moy = {k: 0.0 for k in config.COMPOSANTES_AUTO_PRUNING}
-    dep["toucher_balle"] = 30.0          # Exactement 30 % -> doit être supprimée !
-    moy["toucher_balle"] = 42.5
-    dep["toucher_vers_cage"] = 29.9      # 29.9 % < 30 % -> doit rester active !
-    moy["toucher_vers_cage"] = 28.0
-    dep["wave_dash"] = 55.0              # 55 % -> doit être supprimée !
-    moy["wave_dash"] = 39.0
+    dep["toucher_balle"] = 30.0           # Exactement 30 % -> supprimée !
+    moy["toucher_balle"] = 35.0
+    dep["vitesse_touche_balle"] = 29.9    # < 30 % -> conservée !
+    moy["vitesse_touche_balle"] = 24.0
 
     suppr = verifier_et_elaguer_recompenses(actives, dep, moy, seuil_cas_pct=30.0)
-    noms = [x[0] for x in suppr]
-    assert noms == ["toucher_balle", "wave_dash"]
+    assert [x[0] for x in suppr] == ["toucher_balle"]
     assert actives["toucher_balle"] is False
-    assert actives["wave_dash"] is False
-    assert actives["toucher_vers_cage"] is True
-    assert actives["reset_balle"] is True
+    assert actives["vitesse_touche_balle"] is True
 
-    # 2. Propagation via `reward_state.json` dans `MaRecompense` + suivi `cumuls_episode`
     etat_tmp = tmp_path / "reward_state.json"
     monkeypatch.setattr(config, "CHEMIN_ETAT_RECOMPENSES", etat_tmp)
     env = creer_environnement(render=False)
@@ -168,154 +205,30 @@ def test_auto_pruning_reward_hacking_30_pct(tmp_path, monkeypatch):
         rf = MaRecompense(dt_step=0.05, enregistrer_details=True)
         st.goal_scored = False
 
-        # Avant élagage : touche vers cage = +1.0 (toucher_balle) + ~+2.0 (toucher_vers_cage)
-        st.ball.position = np.array([0.0, 1000.0, 120.0], dtype=np.float32)
-        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
         cb = st.cars[blue_id]
-        cb.physics.position = np.array([0.0, 800.0, 17.0], dtype=np.float32)
+        cb.physics.position = np.array([0.0, 0.0, 17.0], dtype=np.float32)
         cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
-        cb.ball_touches = 0
-        _invalider_caches(st)
-        rf.reset(agents, st, {})
+        st.ball.position = np.array([0.0, 200.0, 93.15], dtype=np.float32)
 
-        st.ball.linear_velocity = np.array([0.0, 2600.0, 120.0], dtype=np.float32)
-        cb.ball_touches = 1
-        _invalider_caches(st)
-        r_avant = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert 2.8 <= r_avant <= 3.1
-        assert abs(rf.cumuls_episode[blue_id]["toucher_balle"] - 1.0) < 1e-5
-        assert 1.85 <= rf.cumuls_episode[blue_id]["toucher_vers_cage"] <= 2.05
-
-        # Suppression de `toucher_balle` seul -> `toucher_vers_cage` continue à rapporter ~+2.0
+        # Suppression de `toucher_balle` seul via reward_state.json -> impulsion vitesse_touche_balle reste active
         etat_tmp.write_text(json.dumps({"actives": actives}), encoding="utf-8")
         rf._dernier_check_etat = 0.0
         rf._etat_mtime = 0.0
-        cb.ball_touches = 0
         st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
+        cb.ball_touches = 0
         _invalider_caches(st)
         rf.reset(agents, st, {})
         assert rf._actives["toucher_balle"] is False
-        assert rf._actives["toucher_vers_cage"] is True
+        assert rf._actives["vitesse_touche_balle"] is True
 
-        st.ball.linear_velocity = np.array([0.0, 2600.0, 120.0], dtype=np.float32)
+        st.ball.linear_velocity = np.array([0.0, 2400.0, 0.0], dtype=np.float32)
         cb.ball_touches = 1
         _invalider_caches(st)
-        r_sans_touche = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert 1.85 <= r_sans_touche <= 2.05
+        rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
         assert rf.cumuls_episode[blue_id]["toucher_balle"] == 0.0
+        assert abs(rf.cumuls_episode[blue_id]["vitesse_touche_balle"] - 2.0) < 1e-5
 
-        # Suppression de TOUTES les composantes -> touche donne 0.0, mais marquer/encaisser/vitesse_but persistent !
-        etat_tmp.write_text(
-            json.dumps({"actives": {k: False for k in config.COMPOSANTES_AUTO_PRUNING}}),
-            encoding="utf-8",
-        )
-        rf._dernier_check_etat = 0.0
-        rf._etat_mtime = 0.0
-        cb.ball_touches = 0
-        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
-        _invalider_caches(st)
-        rf.reset(agents, st, {})
-
-        st.ball.linear_velocity = np.array([0.0, 2600.0, 120.0], dtype=np.float32)
-        cb.ball_touches = 1
-        _invalider_caches(st)
-        r_touche_zero = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert abs(r_touche_zero) < 1e-6
-
-        # But rapide (3500 uu/s) persiste intact : +30 + +6 = +36 ; Orange = -30
-        cb.ball_touches = 0
-        st.ball.position = np.array([0.0, 5350.0, 300.0], dtype=np.float32)
-        st.ball.linear_velocity = np.array([0.0, 3500.0, 0.0], dtype=np.float32)
-        st.goal_scored = True
-        _invalider_caches(st)
-        rew_goal = rf.get_rewards(agents, st, {a: True for a in agents}, {a: False for a in agents}, {})
-        assert 35.8 <= rew_goal[blue_id] <= 36.2
-        assert -30.2 <= rew_goal[orange_id] <= -29.8
-    finally:
-        env.close()
-
-
-def test_air_time_ceiling_reset_ball_reset_use_flip_et_wavedash():
-    env = creer_environnement(render=False)
-    try:
-        st, agents, blue_id, _ = _reset_base(env)
-        cb = st.cars[blue_id]
-
-        # 1. Ceiling reset (+2.0) puis utilisation du flip sur la balle (+4.0)
-        rf = MaRecompense(dt_step=0.1)
-        st.goal_scored = False
-        st.ball.position = np.array([0.0, 1000.0, 1400.0], dtype=np.float32)
-        st.ball.linear_velocity = np.zeros(3, dtype=np.float32)
-        cb.physics.position = np.array([0.0, 900.0, 1980.0], dtype=np.float32)
-        cb.physics.euler_angles = np.array([0.0, math.pi / 2, math.pi], dtype=np.float32)  # inversée au plafond
-        cb.physics.linear_velocity = np.zeros(3, dtype=np.float32)
-        cb.has_flipped = True
-        cb.wheels_with_contact = (False, False, False, False)
-        cb.ball_touches = 0
-        _invalider_caches(st)
-        rf.reset(agents, st, {})
-
-        cb.has_flipped = False
-        cb.has_double_jumped = False
-        cb.air_time_since_jump = 0.0
-        cb.wheels_with_contact = (True, True, True, True)
-        _invalider_caches(st)
-        r_ceil = rf.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert abs(r_ceil - 2.0) < 0.1
-
-        # 2. Ball Flip Reset (+5.0) + Utilisation du flip sur la balle (+4.0)
-        rf2 = MaRecompense(dt_step=0.1)
-        st.ball.position = np.array([0.0, 1800.0, 900.0], dtype=np.float32)
-        cb.physics.position = np.array([0.0, 1750.0, 800.0], dtype=np.float32)
-        cb.physics.euler_angles = np.array([0.0, math.pi / 2, math.pi], dtype=np.float32)
-        cb.has_flipped = True
-        cb.wheels_with_contact = (False, False, False, False)
-        cb.ball_touches = 0
-        _invalider_caches(st)
-        rf2.reset(agents, st, {})
-
-        cb.has_flipped = False
-        cb.has_double_jumped = False
-        cb.air_time_since_jump = 0.0
-        cb.wheels_with_contact = (True, True, True, True)
-        _invalider_caches(st)
-        r_ball_reset = rf2.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert abs(r_ball_reset - 5.0) < 0.2
-
-        # Utilise son flip juste après en touchant la balle -> +4.0 (+1.0 touche)
-        cb.wheels_with_contact = (False, False, False, False)
-        cb.has_flipped = True
-        cb.ball_touches = 1
-        _invalider_caches(st)
-        r_use_reset = rf2.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert r_use_reset >= 4.9
-
-        # 3. Wave dash utile au sol (+3.0) + anti-spam cooldown
-        rf3 = MaRecompense(dt_step=0.05)
-        st.ball.position = np.array([0.0, 2000.0, 93.15], dtype=np.float32)
-        cb.physics.position = np.array([0.0, 0.0, 80.0], dtype=np.float32)
-        cb.physics.euler_angles = np.array([0.0, math.pi / 2, 0.0], dtype=np.float32)
-        cb.physics.linear_velocity = np.array([0.0, 700.0, -50.0], dtype=np.float32)
-        cb.wheels_with_contact = (False, False, False, False)
-        cb.has_flipped = False
-        cb.ball_touches = 0
-        _invalider_caches(st)
-        rf3.reset(agents, st, {})
-
-        # Step flip en l'air juste avant d'atterrir
-        cb.has_flipped = True
-        _invalider_caches(st)
-        rf3.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})
-
-        # Atterrissage avec gros gain de vitesse vers la balle (+500 uu/s)
-        cb.physics.position = np.array([0.0, 50.0, 17.0], dtype=np.float32)
-        cb.physics.linear_velocity = np.array([0.0, 1250.0, 0.0], dtype=np.float32)
-        cb.wheels_with_contact = (True, True, True, True)
-        _invalider_caches(st)
-        r_wd = rf3.get_rewards(agents, st, {a: False for a in agents}, {a: False for a in agents}, {})[blue_id]
-        assert r_wd >= 3.0
-
-        # 4. Vérifie tous les drills de MonSpawn
+        # Vérifie tous les drills de MonSpawn
         sp = MonSpawn()
         for kind in ("wall_air", "ceiling_reset", "ball_reset", "save_shot"):
             sp._appliquer_drill(st, kind)

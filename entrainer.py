@@ -116,6 +116,29 @@ def verifier_et_elaguer_recompenses(
     return nouvelles
 
 
+def trouver_dernier_checkpoint() -> str | None:
+    """Retourne le dossier du checkpoint PPO le plus avancé (celui contenant `ppo_agent.json`)."""
+    if not config.DOSSIER_CHECKPOINTS.exists():
+        return None
+    meilleur_dir: str | None = None
+    meilleur_score: Tuple[int, float] = (-1, -1.0)
+    for meta_path in config.DOSSIER_CHECKPOINTS.rglob("ppo_agent.json"):
+        ckpt_dir = meta_path.parent
+        if not (ckpt_dir / "ppo_learner").is_dir():
+            continue
+        ts = 0
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            ts = int(data.get("cumulative_timesteps", 0))
+        except Exception:
+            pass
+        score = (ts, meta_path.stat().st_mtime)
+        if score > meilleur_score:
+            meilleur_score = score
+            meilleur_dir = str(ckpt_dir)
+    return meilleur_dir
+
+
 def reinitialiser_artefacts_zero() -> None:
     """Purge tous les anciens modèles, historiques et checkpoints pour garantir un départ 100 % vierge."""
     config.DOSSIER_EXPORTS.mkdir(parents=True, exist_ok=True)
@@ -156,12 +179,10 @@ def evaluer_self_play(
     buts = 0
     ep_avec_touche = 0
     vitesses_buts: List[float] = []
+    vitesses_touches: List[float] = []
+    somme_vit_voiture_kmh = 0.0
     steps_totaux = 0
     steps_air = 0
-    wavedashes = 0
-    ceil_resets = 0
-    ball_resets = 0
-    saves = 0
 
     nb_agent_eps = 0
     depassements: Dict[str, int] = {k: 0 for k in config.COMPOSANTES_AUTO_PRUNING}
@@ -173,29 +194,24 @@ def evaluer_self_play(
             obs = env.reset()
             agents = sorted(obs.keys())
             a_touche_ep = False
+            prev_bvel = np.asarray(env.state.ball.linear_velocity, dtype=np.float32).copy()
             for _ in range(max_steps):
                 # Politique stochastique = comportement réel collecté par PPO (détecte fidèlement le farming)
                 actions = {ag: choisir_action(modele, obs[ag], deterministe=False) for ag in agents}
                 obs, _, term, trunc = env.step(actions)
                 st = env.state
+                cur_bvel = np.asarray(st.ball.linear_velocity, dtype=np.float32)
+                delta_b_kmh = float(np.linalg.norm(cur_bvel - prev_bvel)) * 0.036
+                prev_bvel = cur_bvel.copy()
                 for ag in agents:
                     car = st.cars[ag]
                     steps_totaux += 1
+                    somme_vit_voiture_kmh += float(np.linalg.norm(car.physics.linear_velocity)) * 0.036
                     if car.ball_touches > 0:
                         a_touche_ep = True
+                        vitesses_touches.append(delta_b_kmh)
                     if not car.on_ground and float(car.physics.position[2]) >= config.HAUTEUR_AIR_VOITURE_UU:
                         steps_air += 1
-                    if not st.goal_scored:
-                        e = env.reward_fn._etats.get(ag)
-                        if e is not None:
-                            if e.cd_wavedash >= config.COOLDOWN_WAVEDASH_SEC - 1e-3:
-                                wavedashes += 1
-                            if e.cd_reset_plafond >= config.COOLDOWN_RESET_PLAFOND_SEC - 1e-3:
-                                ceil_resets += 1
-                            if e.cd_reset_balle >= config.COOLDOWN_RESET_BALLE_SEC - 1e-3:
-                                ball_resets += 1
-                            if e.cd_save >= config.COOLDOWN_SAVE_SEC - 1e-3:
-                                saves += 1
                 if any(term.values()) or any(trunc.values()):
                     if st.goal_scored:
                         buts += 1
@@ -222,11 +238,9 @@ def evaluer_self_play(
         "taux_buts_pct": round(100.0 * buts / max(1, nb_episodes), 1),
         "taux_touches_pct": round(100.0 * ep_avec_touche / max(1, nb_episodes), 1),
         "vitesse_tir_moy_kmh": round(float(np.mean(vitesses_buts)) if vitesses_buts else 0.0, 1),
+        "vitesse_touche_moy_kmh": round(float(np.mean(vitesses_touches)) if vitesses_touches else 0.0, 1),
+        "vitesse_voiture_moy_kmh": round(somme_vit_voiture_kmh / max(1, steps_totaux), 1),
         "air_time_pct": round(100.0 * steps_air / max(1, steps_totaux), 1),
-        "wavedashes": float(wavedashes),
-        "ceil_resets": float(ceil_resets),
-        "ball_resets": float(ball_resets),
-        "saves": float(saves),
         "depassement_but_pct": {
             k: round(100.0 * depassements[k] / denom, 1) for k in config.COMPOSANTES_AUTO_PRUNING
         },
@@ -239,7 +253,7 @@ def evaluer_self_play(
 class SuiviYBot(PPOMetricsLogger):
     """Logger PPO haute performance : schedule cosinus, auto-pruning anti-reward-hacking & exports live."""
 
-    def __init__(self, duree_minutes: float, run_name: str) -> None:
+    def __init__(self, duree_minutes: float, run_name: str, reprendre: bool = False) -> None:
         super().__init__()
         self.duree_sec = max(6.0, duree_minutes * 60.0)
         self.t_debut = time.monotonic()
@@ -252,6 +266,28 @@ class SuiviYBot(PPOMetricsLogger):
         self.controller_ref: PPOAgentController | None = None
         self.actor_ref: Any = None
         self.historique: List[dict[str, Any]] = []
+        if reprendre:
+            if config.CHEMIN_ETAT_RECOMPENSES.exists():
+                try:
+                    rs = json.loads(config.CHEMIN_ETAT_RECOMPENSES.read_text(encoding="utf-8"))
+                    act = rs.get("actives")
+                    if isinstance(act, dict):
+                        for k in self.recompenses_actives:
+                            if k in act:
+                                self.recompenses_actives[k] = bool(act[k])
+                    sup = rs.get("supprimees")
+                    if isinstance(sup, dict):
+                        self.recompenses_supprimees = dict(sup)
+                    self.derniers_steps = int(rs.get("timesteps", 0))
+                except Exception:
+                    pass
+            if config.CHEMIN_HISTORIQUE.exists():
+                try:
+                    hist = json.loads(config.CHEMIN_HISTORIQUE.read_text(encoding="utf-8"))
+                    if isinstance(hist, list):
+                        self.historique = hist
+                except Exception:
+                    pass
         self._writer = SummaryWriter(log_dir=str(config.DOSSIER_LOGS / run_name))
 
     def _appliquer_schedule(self, prog: float) -> Tuple[float, float]:
@@ -325,10 +361,9 @@ class SuiviYBot(PPOMetricsLogger):
 
         self._writer.add_scalar("Eval/Taux_Buts_Pct", stats["taux_buts_pct"], self.derniers_steps)
         self._writer.add_scalar("Eval/Vitesse_But_Kmh", stats["vitesse_tir_moy_kmh"], self.derniers_steps)
+        self._writer.add_scalar("Eval/Vitesse_Touche_Kmh", stats["vitesse_touche_moy_kmh"], self.derniers_steps)
+        self._writer.add_scalar("Eval/Vitesse_Voiture_Kmh", stats["vitesse_voiture_moy_kmh"], self.derniers_steps)
         self._writer.add_scalar("Eval/Air_Time_Pct", stats["air_time_pct"], self.derniers_steps)
-        self._writer.add_scalar("Eval/WaveDash", stats["wavedashes"], self.derniers_steps)
-        self._writer.add_scalar("Eval/CeilReset", stats["ceil_resets"], self.derniers_steps)
-        self._writer.add_scalar("Eval/BallReset", stats["ball_resets"], self.derniers_steps)
         self._writer.add_scalar("Eval/NbRecompensesActives", float(nb_actives), self.derniers_steps)
         for comp in config.COMPOSANTES_AUTO_PRUNING:
             self._writer.add_scalar(f"RewardActive/{comp}", 1.0 if self.recompenses_actives[comp] else 0.0, self.derniers_steps)
@@ -339,9 +374,8 @@ class SuiviYBot(PPOMetricsLogger):
         print(
             f"\n>>> [{etiquette} | {ecoule_min:.1f} min | {self.derniers_steps:,} steps] "
             f"Buts: {stats['taux_buts_pct']:.1f}% | Touches: {stats['taux_touches_pct']:.1f}% | "
-            f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Air: {stats['air_time_pct']:.1f}% | "
-            f"WaveDash: {int(stats['wavedashes'])} | CeilR: {int(stats['ceil_resets'])} | "
-            f"BallR: {int(stats['ball_resets'])} | Save: {int(stats['saves'])} | "
+            f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Impulsion: {stats['vitesse_touche_moy_kmh']:.1f} km/h | "
+            f"VitCar: {stats['vitesse_voiture_moy_kmh']:.1f} km/h | Air: {stats['air_time_pct']:.1f}% | "
             f"RewActives: {nb_actives}/{len(config.COMPOSANTES_AUTO_PRUNING)} (suppr: {pruned_txt})",
             flush=True,
         )
@@ -393,13 +427,23 @@ class SuiviYBot(PPOMetricsLogger):
         self._writer.close()
 
 
-def entrainer(nb_arenes: int, duree_minutes: float, run_name: str) -> None:
-    """Lance YBot de zéro (ResNet ~1 M params total, TICK_SKIP=6, récompenses complètes dès step 0)."""
-    reinitialiser_artefacts_zero()
+def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bool = False) -> None:
+    """Lance YBot (de zéro par défaut, ou reprise exacte du dernier checkpoint avec `--reprendre`)."""
+    ckpt_load: str | None = None
+    if reprendre:
+        ckpt_load = trouver_dernier_checkpoint()
+        if ckpt_load is None:
+            print("[AVERTISSEMENT] --reprendre demandé mais aucun checkpoint trouvé -> départ de zéro.", flush=True)
+            reprendre = False
+            reinitialiser_artefacts_zero()
+        else:
+            print(f"[REPRISE] Chargement du checkpoint PPO : {ckpt_load}", flush=True)
+    else:
+        reinitialiser_artefacts_zero()
 
     seed = int(time.time_ns() % (2**31 - 1))
     device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
-    suivi = SuiviYBot(duree_minutes=duree_minutes, run_name=run_name)
+    suivi = SuiviYBot(duree_minutes=duree_minutes, run_name=run_name, reprendre=reprendre)
 
     def creer_reseaux(
         obs_space: tuple[str, int],
@@ -410,12 +454,13 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str) -> None:
     ) -> ActorCritic[str, np.ndarray, np.ndarray]:
         actor, critic = creer_resnet_actor_critic(obs_space[1], action_space[1], dtype, device)
         suivi.actor_ref = actor
-        # Export immédiat du modèle vierge (step 0) -> le viewer 3D et Play 1v1 voient tout de suite le départ à zéro
-        sauvegarder_modele(
-            actor,
-            chemin=config.CHEMIN_MODELE,
-            infos={"etiquette": "Départ zéro (step 0)", "timesteps": 0, "minutes_ecoulees": 0.0},
-        )
+        if not reprendre:
+            # Export immédiat du modèle vierge (step 0) uniquement lors d'un vrai départ de zéro
+            sauvegarder_modele(
+                actor,
+                chemin=config.CHEMIN_MODELE,
+                infos={"etiquette": "Départ zéro (step 0)", "timesteps": 0, "minutes_ecoulees": 0.0},
+            )
         log_actor_critic_parameter_counts(actor, critic, agent_controller)
         return SeparateActorCritic(actor, critic)
 
@@ -453,7 +498,7 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str) -> None:
             random_seed=seed,
             timesteps_per_iteration=config.TIMESTEPS_PAR_ITERATION,
             save_every_ts=config.SAVE_CHECKPOINT_EVERY_TS,
-            checkpoint_load_folder=None,
+            checkpoint_load_folder=ckpt_load,
             learner_config=PPOLearnerConfigModel(
                 n_epochs=config.EPOCHS_PPO,
                 batch_size=config.BATCH_SIZE,
@@ -479,14 +524,15 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str) -> None:
         agent_controller_save_folder=str(config.DOSSIER_CHECKPOINTS),
     )
 
+    mode_txt = f"reprise checkpoint {ckpt_load}" if reprendre else "départ garanti de zéro"
     print(
-        f"=== YBot | 1v1 Self-Play Haute Vitesse (~1 M params, TICK_SKIP={config.TICK_SKIP} / {120 // config.TICK_SKIP} Hz) ===\n"
+        f"=== YBot v1.1.1 | 1v1 Self-Play Minimaliste Anti-Hacking (~1 M params, TICK_SKIP={config.TICK_SKIP} / {120 // config.TICK_SKIP} Hz) ===\n"
         f"  Durée      : {duree_minutes / 60.0:.2f} h ({duree_minutes:.1f} min)\n"
         f"  Arènes     : {nb_arenes} matchs 1v1 ({nb_arenes * 2} voitures) | Device : {device_str} (BF16={config.USE_BF16_AMP})\n"
         f"  Réseau     : ResNet-MLP {TAILLE_OBSERVATION}D -> {config.RESNET_BLOCS}×Bloc({config.RESNET_DIM}) (~1.02 M params total) -> {NB_ACTIONS} actions\n"
         f"  PPO / GAE  : gamma={config.GAE_GAMMA}, batch={config.BATCH_SIZE:,}, epochs={config.EPOCHS_PPO}, minibatches={config.NB_MINIBATCHES}\n"
-        f"  Récompenses: Auto-pruning anti-farm (supprimée si > but ±30 dans >= {config.SEUIL_PRUNING_CAS_PCT:.0f}% des cas ; But=±30 & VitBut<=6 persistent)\n"
-        f"  Export 3D  : {config.CHEMIN_MODELE} (départ garanti de zéro)\n",
+        f"  Récompenses: But ±30 (persiste toujours) + touche pure (+1, auto-pruned) + impulsion contact (<=+2) + vitesse centrée & vers balle\n"
+        f"  Export 3D  : {config.CHEMIN_MODELE} ({mode_txt})\n",
         flush=True,
     )
 
@@ -520,6 +566,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--minutes", type=float, default=config.DUREE_MINUTES_DEFAUT, help="Durée totale en minutes")
     parser.add_argument("--heures", type=float, default=None, help="Durée totale en heures (remplace --minutes)")
     parser.add_argument("--run-name", type=str, default="ybot_1v1", help="Nom de la session")
+    parser.add_argument("--reprendre", action="store_true", help="Reprend depuis le dernier checkpoint PPO sans purger")
     return parser.parse_args()
 
 
@@ -528,7 +575,7 @@ def main() -> None:
     duree_minutes = args.heures * 60.0 if args.heures is not None else args.minutes
     nb_arenes = args.n_proc if args.exact_proc else min(config.MAX_ARENES, max(args.n_proc, int(round(args.n_proc * config.MULTIPLICATEUR_ARENES))))
     config.DOSSIER_EXPORTS.mkdir(parents=True, exist_ok=True)
-    entrainer(nb_arenes=nb_arenes, duree_minutes=duree_minutes, run_name=args.run_name)
+    entrainer(nb_arenes=nb_arenes, duree_minutes=duree_minutes, run_name=args.run_name, reprendre=args.reprendre)
 
 
 if __name__ == "__main__":
