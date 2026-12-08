@@ -33,8 +33,14 @@ CHEMIN_HISTORIQUE = DOSSIER_EXPORTS / "historique_entrainement.json"
 CHEMIN_ETAT_RECOMPENSES = DOSSIER_EXPORTS / "reward_state.json"
 CHEMIN_ETAT_PHASE = DOSSIER_EXPORTS / "phase_state.json"
 CHEMIN_PREDICTEUR_CKPT = DOSSIER_EXPORTS / "predicteur_ckpt.pt"
+CHEMIN_MODELE_NEXTO = DOSSIER_PROJET / "nexto" / "nexto-model.pt"
 DOSSIER_CHECKPOINTS = DOSSIER_PROJET / "checkpoints"
 DOSSIER_LOGS = DOSSIER_PROJET / "runs"
+
+# --- Adversaire d'entraînement ---
+ADVERSAIRE_DEFAUT = "nexto"           # "nexto" (vrai Nexto GPU batché) ou "self_play"
+NEXTO_BETA_TRAIN = 0.85               # Niveau Nexto en entraînement (très fort + variété sur les kickoffs)
+NEXTO_BETA_EVAL = 1.0                 # Niveau Nexto en évaluation (1.0 = 100 % déterministe plein potentiel)
 
 # --- Simulation 1v1 haute vitesse (20 Hz) ---
 DUREE_MINUTES_DEFAUT = 1440.0         # 24 h par défaut (s'adapte à tout --minutes multi-jours)

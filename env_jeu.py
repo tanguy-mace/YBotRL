@@ -31,6 +31,7 @@ from rlgym_tools.rocket_league.action_parsers.advanced_lookup_table_action impor
 )
 
 import config
+from adversaire_nexto import OFFSET_ACTIONS_NEXTO, TABLE_ACTIONS_NEXTO
 from recompenses import GOAL_TARGET_Y, GOAL_TARGET_Z, MaRecompense
 
 TAILLE_OBSERVATION = 115
@@ -71,11 +72,28 @@ class ParseurActionsAvecMemoire(RepeatAction):
         state: GameState,
         shared_info: Dict[str, Any],
     ) -> Dict[AgentID, np.ndarray]:
-        repeated = super().parse_actions(actions, state, shared_info)
         prev = shared_info.setdefault("prev_actions", {})
-        for ag, mat in repeated.items():
-            prev[ag] = np.asarray(mat[-1], dtype=np.float32)
-        return repeated
+        out: Dict[AgentID, np.ndarray] = {}
+        standard_actions: Dict[AgentID, Any] = {}
+
+        for ag, raw_act in actions.items():
+            idx = int(np.asarray(raw_act).reshape(-1)[0])
+            if idx >= OFFSET_ACTIONS_NEXTO:
+                # Action issue directement de la table exacte 90 actions de Nexto (100..189)
+                n_idx = min(len(TABLE_ACTIONS_NEXTO) - 1, max(0, idx - OFFSET_ACTIONS_NEXTO))
+                ctrl = TABLE_ACTIONS_NEXTO[n_idx]
+                out[ag] = np.repeat(ctrl[None, :], self.repeats, axis=0)
+                prev[ag] = ctrl.copy()
+            else:
+                standard_actions[ag] = raw_act
+
+        if standard_actions:
+            repeated = super().parse_actions(standard_actions, state, shared_info)
+            for ag, mat in repeated.items():
+                out[ag] = mat
+                prev[ag] = np.asarray(mat[-1], dtype=np.float32)
+
+        return out
 
 
 class MonObservation(ObsBuilder[AgentID, np.ndarray, GameState, Tuple[str, int]]):

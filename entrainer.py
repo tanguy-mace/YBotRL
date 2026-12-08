@@ -59,6 +59,7 @@ from torch.optim import Adam, Optimizer
 from torch.utils.tensorboard import SummaryWriter
 
 import config
+from adversaire_nexto import ControleurContreNexto, NextoAdversaire
 from env_jeu import NB_ACTIONS, TAILLE_OBSERVATION, creer_environnement
 from modele import (
     ContexteDeuxPhases,
@@ -189,9 +190,14 @@ def evaluer_self_play(
     chemin_modele: str,
     nb_episodes: int = 20,
     actives: Dict[str, bool] | None = None,
+    adversaire: str = config.ADVERSAIRE_DEFAUT,
 ) -> Dict[str, Any]:
-    """Évalue le modèle décisionnel (+ prédicteur si Phase 2) en 1v1 CPU et détecte tout reward hacking."""
+    """Évalue YBot (1v1 CPU) en self-play ou contre Nexto (`beta=1.0`) et détecte tout reward hacking."""
     modele, _ = charger_modele(chemin_modele, device="cpu")
+    nexto_eval: Optional[NextoAdversaire] = None
+    if adversaire == "nexto":
+        nexto_eval = NextoAdversaire(device="cpu", beta=config.NEXTO_BETA_EVAL)
+
     env = creer_environnement(render=False)
     env.reward_fn._enregistrer_details = True
     if actives is not None:
@@ -199,6 +205,7 @@ def evaluer_self_play(
 
     seuil_but = abs(float(config.RECOMPENSES["marquer"]))
     buts = 0
+    buts_encaisses = 0
     ep_avec_touche = 0
     vitesses_buts: List[float] = []
     steps_totaux = 0
@@ -212,15 +219,32 @@ def evaluer_self_play(
 
     try:
         max_steps = int(config.EVAL_DUREE_MAX_EPISODE_SEC * (120.0 / config.TICK_SKIP))
-        for _ in range(nb_episodes):
+        for ep_idx in range(nb_episodes):
             obs = env.reset()
             agents = sorted(obs.keys())
             a_touche_ep = False
+
+            if nexto_eval is not None and len(agents) >= 2:
+                ybot_id = agents[ep_idx % len(agents)]
+                eval_agents = [ybot_id]
+            else:
+                ybot_id = None
+                eval_agents = agents
+
             for _ in range(max_steps):
-                actions = {ag: choisir_action(modele, obs[ag], deterministe=False) for ag in agents}
+                if nexto_eval is not None and ybot_id is not None:
+                    actions: Dict[str, np.ndarray] = {}
+                    for ag in agents:
+                        if ag == ybot_id:
+                            actions[ag] = choisir_action(modele, obs[ag], deterministe=False)
+                        else:
+                            actions[ag] = nexto_eval.choisir_actions_batch([obs[ag]], beta=config.NEXTO_BETA_EVAL)[0]
+                else:
+                    actions = {ag: choisir_action(modele, obs[ag], deterministe=False) for ag in agents}
+
                 obs, _, term, trunc = env.step(actions)
                 st = env.state
-                for ag in agents:
+                for ag in eval_agents:
                     car = st.cars[ag]
                     steps_totaux += 1
                     if car.ball_touches > 0:
@@ -229,11 +253,18 @@ def evaluer_self_play(
                         steps_air += 1
                 if any(term.values()) or any(trunc.values()):
                     if st.goal_scored:
-                        buts += 1
-                        vitesses_buts.append(float(np.linalg.norm(st.ball.linear_velocity)) * 0.036)
+                        if ybot_id is not None:
+                            if st.scoring_team == st.cars[ybot_id].team_num:
+                                buts += 1
+                                vitesses_buts.append(float(np.linalg.norm(st.ball.linear_velocity)) * 0.036)
+                            else:
+                                buts_encaisses += 1
+                        else:
+                            buts += 1
+                            vitesses_buts.append(float(np.linalg.norm(st.ball.linear_velocity)) * 0.036)
                     break
 
-            for ag in agents:
+            for ag in eval_agents:
                 nb_agent_eps += 1
                 cumuls = env.reward_fn.cumuls_episode.get(ag, {})
                 for comp in config.COMPOSANTES_AUTO_PRUNING:
@@ -253,6 +284,7 @@ def evaluer_self_play(
     denom = max(1, nb_agent_eps)
     return {
         "taux_buts_pct": round(100.0 * buts / max(1, nb_episodes), 1),
+        "taux_encaisses_pct": round(100.0 * buts_encaisses / max(1, nb_episodes), 1),
         "taux_touches_pct": round(100.0 * ep_avec_touche / max(1, nb_episodes), 1),
         "vitesse_tir_moy_kmh": round(float(np.mean(vitesses_buts)) if vitesses_buts else 0.0, 1),
         "air_time_pct": round(100.0 * steps_air / max(1, steps_totaux), 1),
@@ -277,6 +309,7 @@ class SuiviYBot(PPOMetricsLogger):
         contexte_phase: ContexteDeuxPhases,
         entraineur_pred: EntraineurPredicteur,
         reprendre: bool = False,
+        adversaire: str = config.ADVERSAIRE_DEFAUT,
     ) -> None:
         super().__init__()
         self.duree_sec = max(6.0, duree_minutes * 60.0)
@@ -285,6 +318,7 @@ class SuiviYBot(PPOMetricsLogger):
         self._premier_export_fait = False
         self.contexte_phase = contexte_phase
         self.entraineur_pred = entraineur_pred
+        self.adversaire = adversaire
         self.recompenses_actives: Dict[str, bool] = {k: True for k in config.COMPOSANTES_AUTO_PRUNING}
         self.recompenses_supprimees: Dict[str, Dict[str, Any]] = {}
         self.derniers_steps = 0
@@ -354,6 +388,7 @@ class SuiviYBot(PPOMetricsLogger):
             str(config.CHEMIN_MODELE),
             nb_episodes=nb_eval,
             actives=self.recompenses_actives,
+            adversaire=self.adversaire,
         )
 
         # Auto-suppression de toute récompense qui dépasse le but (>= 30 % des cas)
@@ -429,10 +464,11 @@ class SuiviYBot(PPOMetricsLogger):
         self._writer.flush()
 
         pruned_txt = ",".join(self.recompenses_supprimees.keys()) if self.recompenses_supprimees else "aucune"
+        enc_txt = f" | Encaissés: {stats['taux_encaisses_pct']:.1f}%" if self.adversaire == "nexto" else ""
         print(
             f"\n>>> [{etiquette} | {ecoule_min:.1f} min | {self.derniers_steps:,} steps] "
             f"Buts: {stats['taux_buts_pct']:.1f}% | Touches: {stats['taux_touches_pct']:.1f}% | "
-            f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h | Phase: {phase_cur} | "
+            f"Tir moy: {stats['vitesse_tir_moy_kmh']:.1f} km/h{enc_txt} | Phase: {phase_cur} | "
             f"Pred: {mp.taux_reussite_pct:.1f}% (1s={mp.err_1s_uu:.0f}uu, 5s={mp.err_5s_uu:.0f}uu, 10s={mp.err_10s_uu:.0f}uu) | "
             f"Saves: {int(stats['saves'])} | TirsRatés: {int(stats['tirs_cadres_rates'])} | "
             f"RewActives: {nb_actives}/{len(config.COMPOSANTES_AUTO_PRUNING)} (suppr: {pruned_txt})",
@@ -492,8 +528,14 @@ class SuiviYBot(PPOMetricsLogger):
         self._writer.close()
 
 
-def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bool = False) -> None:
-    """Lance YBot v2.0.1 (Prédicteur T+1..10s permanent + Décision PPO en 2 phases)."""
+def entrainer(
+    nb_arenes: int,
+    duree_minutes: float,
+    run_name: str,
+    reprendre: bool = False,
+    adversaire: str = config.ADVERSAIRE_DEFAUT,
+) -> None:
+    """Lance YBot v2.0.1 (Prédicteur T+1..10s permanent + Décision PPO en 2 phases, contre Nexto ou Self-Play)."""
     ckpt_load: str | None = None
     if reprendre:
         ckpt_load = trouver_dernier_checkpoint()
@@ -531,6 +573,7 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bo
         contexte_phase=contexte_phase,
         entraineur_pred=entraineur_pred,
         reprendre=reprendre,
+        adversaire=adversaire,
     )
 
     def on_trajectories(trajectoires: List[Any]) -> None:
@@ -641,10 +684,12 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bo
 
     n_pred_params = sum(p.numel() for p in predicteur.parameters())
     mode_txt = f"reprise checkpoint {ckpt_load}" if reprendre else "départ garanti de zéro"
+    adv_txt = f"Nexto GPU batché (beta={config.NEXTO_BETA_TRAIN}, Bleu/Orange alternés)" if adversaire == "nexto" else "Self-Play 1v1"
     print(
-        f"=== YBot v{config.VERSION_YBOT} | Double Modèle 2 Phases (Prédicteur T+1..10s + Décision PPO, TICK_SKIP={config.TICK_SKIP}) ===\n"
+        f"=== YBot v{config.VERSION_YBOT} | Double Modèle 2 Phases vs {adv_txt} (TICK_SKIP={config.TICK_SKIP}) ===\n"
         f"  Durée       : {duree_minutes / 60.0:.2f} h ({duree_minutes:.1f} min) | Phase initiale : {contexte_phase.phase}\n"
         f"  Arènes      : {nb_arenes} matchs 1v1 ({nb_arenes * 2} voitures) | Device : {device_str}\n"
+        f"  Adversaire  : {adv_txt}\n"
         f"  Modèle 1    : Prédicteur 115D -> 60D (10×1s balle+adv, {n_pred_params:,} params, entraînement PERMANENT)\n"
         f"  Modèle 2    : Décision 175D (115D + 60D neutre en P1 / prédictions en P2) -> {NB_ACTIONS} actions\n"
         f"  Bascule P2  : réussite >= {config.PRED_SEUIL_REUSSITE_PCT:.0f}% & err_1s <= {config.PRED_SEUIL_ERR_1S_MAX_UU:.0f} uu "
@@ -654,18 +699,24 @@ def entrainer(nb_arenes: int, duree_minutes: float, run_name: str, reprendre: bo
         flush=True,
     )
 
-    controller = PPOAgentController(
+    ppo_controller = PPOAgentController(
         actor_critic_factory=creer_reseaux,
         optimizers_factory=creer_optimiseurs,
         experience_buffer=NumpyExperienceBuffer(ProcesseurTrajectoiresV2(on_trajectories)),
         metrics_logger=suivi,
         obs_standardizer=None,
     )
-    suivi.controller_ref = controller
+    suivi.controller_ref = ppo_controller
+
+    if adversaire == "nexto":
+        nexto_adv = NextoAdversaire(device=device, beta=config.NEXTO_BETA_TRAIN)
+        agent_controller: Any = ControleurContreNexto(ppo_controller=ppo_controller, nexto=nexto_adv)
+    else:
+        agent_controller = ppo_controller
 
     coordinator = LearningCoordinator(
         creer_environnement,
-        agent_controller=controller,
+        agent_controller=agent_controller,
         config=cfg_learn,
     )
     suivi.coordinator = coordinator
@@ -685,6 +736,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heures", type=float, default=None, help="Durée totale en heures (remplace --minutes)")
     parser.add_argument("--run-name", type=str, default="ybot_v2", help="Nom de la session")
     parser.add_argument("--reprendre", action="store_true", help="Reprend depuis le dernier checkpoint PPO + Prédicteur")
+    parser.add_argument("--adversaire", choices=["nexto", "self_play"], default=config.ADVERSAIRE_DEFAUT, help="Adversaire : nexto (défaut) ou self_play")
     return parser.parse_args()
 
 
@@ -693,7 +745,13 @@ def main() -> None:
     duree_minutes = args.heures * 60.0 if args.heures is not None else args.minutes
     nb_arenes = args.n_proc if args.exact_proc else min(config.MAX_ARENES, max(args.n_proc, int(round(args.n_proc * config.MULTIPLICATEUR_ARENES))))
     config.DOSSIER_EXPORTS.mkdir(parents=True, exist_ok=True)
-    entrainer(nb_arenes=nb_arenes, duree_minutes=duree_minutes, run_name=args.run_name, reprendre=args.reprendre)
+    entrainer(
+        nb_arenes=nb_arenes,
+        duree_minutes=duree_minutes,
+        run_name=args.run_name,
+        reprendre=args.reprendre,
+        adversaire=args.adversaire,
+    )
 
 
 if __name__ == "__main__":

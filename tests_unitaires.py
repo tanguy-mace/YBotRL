@@ -303,3 +303,36 @@ def test_recompenses_v2_save_anti_hacking_tir_rate_et_auto_pruning(tmp_path, mon
             assert st.ball.position[2] > 200.0
     finally:
         env.close()
+
+
+def test_nexto_obs_conversion_et_env_step():
+    """Vérifie la conversion obs_115 -> Nexto (q, kv, m), l'exécution d'actions Nexto (100..189) et un mini-match 1v1."""
+    from adversaire_nexto import OFFSET_ACTIONS_NEXTO, TABLE_ACTIONS_NEXTO, NextoAdversaire
+
+    nexto_cpu = NextoAdversaire(device="cpu", beta=1.0)
+    env = creer_environnement(render=False)
+    try:
+        obs = env.reset()
+        agents = sorted(obs.keys())
+        assert len(agents) == 2
+        y_id, n_id = agents[0], agents[1]
+
+        # Inférence Nexto sur Bleu ET Orange : logits finis de forme (2, 90), actions dans [100, 189]
+        batch = torch.from_numpy(np.stack([obs[y_id], obs[n_id]], axis=0))
+        logits = nexto_cpu.logits_batch(batch)
+        assert logits.shape == (2, 90) and torch.all(torch.isfinite(logits))
+
+        acts_n = nexto_cpu.choisir_actions_batch([obs[n_id]], beta=1.0)
+        assert acts_n.shape == (1, 1) and OFFSET_ACTIONS_NEXTO <= int(acts_n[0, 0]) < OFFSET_ACTIONS_NEXTO + 90
+
+        # Mini-match 1v1 YBot (action 0..91) vs Nexto (action 100..189) sur 15 steps
+        for _ in range(15):
+            a_nexto = nexto_cpu.choisir_actions_batch([obs[n_id]], beta=1.0)[0]
+            a_ybot = np.array([12], dtype=np.int64)
+            obs, rews, term, trunc = env.step({y_id: a_ybot, n_id: a_nexto})
+            assert np.all(np.isfinite(obs[y_id])) and np.all(np.isfinite(obs[n_id]))
+            if any(term.values()) or any(trunc.values()):
+                obs = env.reset()
+        assert TABLE_ACTIONS_NEXTO.shape == (90, 8)
+    finally:
+        env.close()
