@@ -74,8 +74,8 @@ PRED_VAL_FRAC = 0.10                  # 10 % des trajectoires isolées en valida
 #   ex. : +1s -> 500 uu (~5.4 rayons de balle), +5s -> 1300 uu, +10s -> 2300 uu (terrain = 8192×10240 uu)
 PRED_MARGE_BASE_UU = 500.0
 PRED_MARGE_PAS_UU = 200.0
-PRED_SEUIL_REUSSITE_PCT = 65.0        # Taux de réussite global (%) sur validation pour passer en Phase 2
-PRED_SEUIL_ERR_1S_MAX_UU = 650.0      # Garde-fou court terme : erreur moyenne à T+1s <= 650 uu
+PRED_SEUIL_REUSSITE_PCT = 50.0        # Taux de réussite combiné (%) balle+adv sur validation pour passer en Phase 2
+PRED_SEUIL_ERR_1S_MAX_UU = 350.0      # Garde-fou court terme : erreur moyenne à T+1s <= 350 uu
 PRED_MIN_STEPS_PHASE1 = 15_000_000    # Minimum de steps en Phase 1 (évite bascule sur jeu aléatoire/immobile)
 PRED_VALIDATIONS_CONSECUTIVES = 5     # Nombre d'itérations consécutives au-dessus du seuil avant bascule Phase 2
 

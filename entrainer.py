@@ -534,6 +534,7 @@ def entrainer(
     run_name: str,
     reprendre: bool = False,
     adversaire: str = config.ADVERSAIRE_DEFAUT,
+    phase_forcee: int | None = None,
 ) -> None:
     """Lance YBot v2.0.1 (Prédicteur T+1..10s permanent + Décision PPO en 2 phases, contre Nexto ou Self-Play)."""
     ckpt_load: str | None = None
@@ -566,6 +567,15 @@ def entrainer(
             flush=True,
         )
 
+    if phase_forcee is not None and phase_forcee != entraineur_pred.phase:
+        ancienne = entraineur_pred.phase
+        entraineur_pred.phase = int(phase_forcee)
+        print(
+            f"[PHASE {phase_forcee}] Bascule explicite Phase {ancienne} -> Phase {phase_forcee} "
+            f"(poids & optimiseur du prédicteur conservés, maj={entraineur_pred.nb_mises_a_jour})",
+            flush=True,
+        )
+
     contexte_phase = ContexteDeuxPhases(predicteur=predicteur, phase=entraineur_pred.phase)
     suivi = SuiviYBot(
         duree_minutes=duree_minutes,
@@ -575,6 +585,13 @@ def entrainer(
         reprendre=reprendre,
         adversaire=adversaire,
     )
+    if phase_forcee is not None:
+        entraineur_pred.sauvegarder_etat(timesteps=suivi.derniers_steps)
+        ecrire_etat_phase(
+            phase=contexte_phase.phase,
+            metriques=MetriquesPredicteur(phase_active=contexte_phase.phase),
+            timesteps=suivi.derniers_steps,
+        )
 
     def on_trajectories(trajectoires: List[Any]) -> None:
         """Exécuté à chaque itération PPO : entraîne le Modèle 1 en permanence et vérifie la bascule Phase 1 -> 2."""
@@ -737,6 +754,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-name", type=str, default="ybot_v2", help="Nom de la session")
     parser.add_argument("--reprendre", action="store_true", help="Reprend depuis le dernier checkpoint PPO + Prédicteur")
     parser.add_argument("--adversaire", choices=["nexto", "self_play"], default=config.ADVERSAIRE_DEFAUT, help="Adversaire : nexto (défaut) ou self_play")
+    parser.add_argument("--phase", type=int, choices=[1, 2], default=None, help="Force la phase initiale (1 ou 2) ; par défaut auto / restaurée")
     return parser.parse_args()
 
 
@@ -751,6 +769,7 @@ def main() -> None:
         run_name=args.run_name,
         reprendre=args.reprendre,
         adversaire=args.adversaire,
+        phase_forcee=args.phase,
     )
 
 
